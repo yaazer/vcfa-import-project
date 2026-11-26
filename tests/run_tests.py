@@ -1365,9 +1365,10 @@ def _e2e_env(tmp, scenario, settle="2"):
     return env
 
 
-def _seed_cluster(tmp, namespaces, subnets):
+def _seed_cluster(tmp, namespaces, subnets, subnet_shared=None):
     Path(tmp, "cluster.json").write_text(json.dumps({
         "namespaces": namespaces, "subnets": subnets,
+        "subnet_shared": subnet_shared or {},
         "batches": {}, "polls": {}, "applies": 0,
     }), encoding="utf-8")
 
@@ -1544,6 +1545,9 @@ def t_e2e_preflight_vpc_subnet():
     """The lab case: subnet lives in the VPC namespace, batch references it by name."""
     with tempfile.TemporaryDirectory() as tmp:
         env = _e2e_env(tmp, "happy")
+        # Not confirmed shared either way (whether the real subnet carries status.shared
+        # is unknown -- the homelab that produced this case has not been re-checked): read
+        # as not-confirmed-shared, so this stays a warning rather than a block.
         _seed_cluster(tmp, ["migration-testing-ns-kcvm5", "testing-vpc-k826r"],
                       ["testing-vpc-k826r/migration-testing"])
         cfg = _write_config(tmp)
@@ -1555,6 +1559,31 @@ def t_e2e_preflight_vpc_subnet():
         assert "[ok] target subnets exist" in out, out
         assert "VPC-scoped" in out and "testing-vpc-k826r" in out, out
         assert "preflight passed" in out, out
+
+
+@test("e2e: a shared subnet not attached to its namespace blocks preflight, not a silent pass")
+def t_e2e_preflight_shared_subnet_not_attached():
+    """A distinct namespace pair from the 2026-09 VPC-namespace case below, so this does
+    not imply anything about whether that older subnet is itself shared (unconfirmed).
+    Here the subnet found elsewhere is positively marked status.shared: true: a shared
+    subnet is attached per consuming namespace, so finding it only elsewhere means it has
+    not been attached to this one (lab, 2026-11-26: 8cs-workstations-3sfq7 sat on the same
+    VPC as a shared subnet stored under 8cs-servers-yg83h but still could not use it until
+    a second object of the same name was created in 8cs-workstations-3sfq7 itself -- this
+    must not pass preflight quietly)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        env = _e2e_env(tmp, "happy")
+        _seed_cluster(tmp, ["8cs-workstations-3sfq7", "8cs-servers-yg83h"],
+                      ["8cs-servers-yg83h/c4isrtdc-1245-csni-dev-ngdc-application"],
+                      subnet_shared={"8cs-servers-yg83h/c4isrtdc-1245-csni-dev-ngdc-application": True})
+        cfg = _write_config(tmp)
+        write_csv(str(Path(tmp, "inv.csv")),
+                  [["ubuntu-2", "vm-3064", "8cs-workstations-3sfq7", "c4isrtdc-1245-csni-dev-ngdc-application"]],
+                  ["vm_name", "moref", "namespace", "subnet"])
+        _run_cli(["-c", cfg, "load", "-i", str(Path(tmp, "inv.csv"))], env, tmp)
+        out = _run_cli(["-c", cfg, "preflight"], env, tmp, expect=2).stdout
+        assert "not attached" in out, out
+        assert "8cs-workstations-3sfq7/c4isrtdc-1245-csni-dev-ngdc-application" in out, out
 
 
 @test("e2e: preflight reports the Mobility Operator pod")
@@ -8096,7 +8125,8 @@ E2E = [
     t_e2e_web_governance, t_e2e_cli_governance,
     t_fake_operator_name_collision,
     t_e2e_happy, t_e2e_precheck_gate, t_e2e_preflight_missing, t_e2e_flaky,
-    t_e2e_init_maps, t_e2e_preflight_subnet_hint, t_e2e_preflight_vpc_subnet, t_e2e_preflight_operator_pod,
+    t_e2e_init_maps, t_e2e_preflight_subnet_hint, t_e2e_preflight_vpc_subnet,
+    t_e2e_preflight_shared_subnet_not_attached, t_e2e_preflight_operator_pod,
     t_e2e_running_message, t_e2e_vanished_batch, t_e2e_abandon, t_e2e_abandon_refuses_live_import,
     t_e2e_circuit_breaker, t_e2e_commit_gate, t_e2e_commit_already_done, t_e2e_dry_run, t_e2e_resume,
     t_e2e_report, t_e2e_server_dry_run,

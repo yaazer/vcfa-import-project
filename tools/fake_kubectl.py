@@ -490,6 +490,7 @@ def main(argv: list) -> int:
     data = load_state()
     data.setdefault("vms", {})
     data.setdefault("vm_recreated", {})
+    data.setdefault("subnet_shared", {})
     ns = arg_value(argv, "-n") or arg_value(argv, "--namespace")
 
     if verb == "config":
@@ -615,16 +616,21 @@ def main(argv: list) -> int:
                 return 1
             if name is None:
                 # A listing: everything seeded for this namespace, shaped like the API.
+                # `status.shared` lives on the item (lab, 2026-11-26: that field is under
+                # status, not spec) so _find_subnet_elsewhere can read it from this same
+                # cluster-wide listing without a second named get.
                 items = []
                 for key in data["subnets"]:
                     if ns and not key.startswith(ns + "/"):   # no -n means -A
                         continue
                     obj_name = key.split("/", 1)[1]
+                    shared = data.get("subnet_shared", {}).get(key)
                     items.append({
                         "apiVersion": "crd.nsx.vmware.com/v1alpha1", "kind": "Subnet",
                         "metadata": {"name": obj_name, "namespace": key.split("/", 1)[0],
                                      "annotations": {"vmware-system-display-name":
                                                      obj_name.replace("subnet-", "")}},
+                        "status": ({"shared": shared} if shared is not None else {}),
                     })
                 print(json.dumps({"apiVersion": "v1", "kind": "List", "items": items}))
                 return 0
