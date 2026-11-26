@@ -29,6 +29,13 @@ sys.path.insert(0, str(ROOT))
 # is tested on its own (t_terms_*), against other, fresh acceptance files.
 _ACCEPT_DIR = tempfile.mkdtemp(prefix="vcfa-accept-")
 os.environ["VCFA_ACCEPTANCE_FILE"] = os.path.join(_ACCEPT_DIR, "acceptance.json")
+
+# secrets_store.py must never touch this machine's real saved vCenter credential or
+# last-used account while testing (an account-lockout risk if a test posts a wrong
+# password expecting it to be rejected, and a real credential would otherwise silently
+# pre-fill the Discover form). Subprocesses inherit this.
+_CONFIG_DIR = tempfile.mkdtemp(prefix="vcfa-config-")
+os.environ["VCFA_CONFIG_DIR"] = _CONFIG_DIR
 from vcfaimport import legal as _legal  # noqa: E402
 _legal.record("vcfa-import test suite", _legal.ACCEPT_PHRASE, via="tests")
 
@@ -1403,7 +1410,12 @@ def _write_config(tmp, **overrides):
 
 def _run_cli(args, env, tmp, expect=0):
     cmd = [sys.executable, str(ROOT / "vcfa-import.py")] + args
-    proc = subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=tmp, timeout=300)
+    # input="" (not stdin=DEVNULL): closing an empty pipe is what makes sys.stdin.isatty()
+    # read False here. DEVNULL alone does not -- confirmed on this Windows Python build,
+    # where a CLI command with no credentials available anywhere would otherwise call
+    # getpass.getpass() against a stdin a test can never satisfy, hanging until this
+    # call's own timeout kills it rather than failing in the second or two it should.
+    proc = subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=tmp, timeout=300, input="")
     if expect is not None and proc.returncode != expect:
         raise AssertionError(
             "exit {} (wanted {}) for {}\nSTDOUT:\n{}\nSTDERR:\n{}".format(
@@ -6064,6 +6076,73 @@ def t_password_storage():
         access.PBKDF2_ITERATIONS = saved
 
 
+@test("web console: saving/forgetting a vCenter credential is admin-only and goes through secrets_store")
+def t_web_vcenter_auth_save_forget():
+    from vcfaimport import secrets_store
+    sys.path.insert(0, str(ROOT / "tools"))
+    import fake_vcenter
+
+    # Never touch the real OS secret store (or its non-secret last-account pointer
+    # file) from a test run: a tiny in-memory fake stands in, so this only checks
+    # that api.py calls secrets_store correctly -- secrets_store.py's own platform
+    # backends are exercised by reading the module, not by this test (no portable
+    # way to fake DPAPI/secret-tool here).
+    saved, last_ref = {}, {}
+    orig = (secrets_store.save, secrets_store.load, secrets_store.forget, secrets_store.has_saved,
+           secrets_store.available, secrets_store.last_account, secrets_store.remember_last)
+
+    def fake_save(server, user, password):
+        saved[(server, user)] = password
+        last_ref["v"] = (server, user)
+
+    def fake_load(server, user):
+        return saved.get((server, user))
+
+    def fake_forget(server, user):
+        removed = saved.pop((server, user), None) is not None
+        if last_ref.get("v") == (server, user):
+            last_ref.pop("v", None)
+        return removed
+
+    secrets_store.save, secrets_store.load, secrets_store.forget = fake_save, fake_load, fake_forget
+    secrets_store.has_saved = lambda server, user: (server, user) in saved
+    secrets_store.available = lambda: True
+    secrets_store.last_account = lambda: last_ref.get("v")
+    secrets_store.remember_last = lambda server, user: last_ref.__setitem__("v", (server, user))
+    server, port = fake_vcenter.serve(count=3)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            c = _Console(tmp)
+            try:
+                olga = c.ok("POST", "/api/users", {"name": "olga", "role": "operator"})["token"]
+                vc = "http://127.0.0.1:{}".format(port)
+                body = {"server": vc, "user": fake_vcenter.USER, "password": fake_vcenter.PASSWORD, "insecure": True}
+                eq(c.call("POST", "/api/vcenter/auth/save", body, token=olga)[0], 403,
+                   "an operator cannot save a vCenter credential")
+                eq(c.call("POST", "/api/vcenter/auth/forget", {}, token=olga)[0], 403)
+                eq(c.ok("GET", "/api/info")["features"]["vcenter_password_saved"], False)
+
+                saved_result = c.ok("POST", "/api/vcenter/auth/save", body)
+                eq(saved_result, {"saved": True, "server": vc, "user": fake_vcenter.USER})
+                eq(saved.get((vc, fake_vcenter.USER)), fake_vcenter.PASSWORD)
+                eq(c.ok("GET", "/api/info")["features"]["vcenter_password_saved"], True)
+
+                bad = dict(body, password="wrong-password")
+                status, data, _ = c.call("POST", "/api/vcenter/auth/save", bad)
+                eq(status, 400, "a credential that cannot connect is never saved")
+
+                removed = c.ok("POST", "/api/vcenter/auth/forget", {})
+                eq(removed, {"removed": True})
+                eq(c.ok("GET", "/api/info")["features"]["vcenter_password_saved"], False)
+                eq(c.ok("POST", "/api/vcenter/auth/forget", {}), {"removed": False}, "nothing left to remove")
+            finally:
+                c.close()
+    finally:
+        server.shutdown()
+        (secrets_store.save, secrets_store.load, secrets_store.forget, secrets_store.has_saved,
+         secrets_store.available, secrets_store.last_account, secrets_store.remember_last) = orig
+
+
 @test("web console: named users and roles; settings, apps, readiness and notify-test endpoints")
 def t_web_roles_settings():
     cap = _Capture()
@@ -6861,6 +6940,207 @@ def t_rediscovery_renamed_moved():
         eq(store.get_vm("vm-1")["vm_name"], "web-01-old")
         eq(store.get_vm("vm-2")["vm_name"], "orders-db", "a name from the inventory file is kept")
         store.close()
+
+
+@test("a refresh pass that skips tools/placement/tags/storage never clobbers what the last full discover knew")
+def t_rediscovery_skip_phases_preserves_facts():
+    from vcfaimport import state as vst
+    from vcfaimport.vcenter import DiscoveredVm as D
+    with tempfile.TemporaryDirectory() as tmp:
+        store = _store(tmp)
+        _record(store, "vm-1", "web-01")
+        store.upsert_discovered([D(moref="vm-1", name="web-01", folder="Prod/Web", datacenter="DC1",
+                                   cluster="Cluster-A", tools_status="RUNNING (VMware Tools is running)",
+                                   ip="10.0.0.5",
+                                   facts={"storage_compliance": "COMPLIANT",
+                                          "storage_policies": {"home": "pol-1"}})])
+        store.set_vm_state("vm-1", vst.S_PRECHECK_PASSED, stage="precheck")
+
+        # A refresh pass: vcenter.discover() with tools/placement/tags/storage all off
+        # leaves DiscoveredVm at its dataclass defaults for everything those phases own.
+        summary = store.upsert_discovered(
+            [D(moref="vm-1", name="web-01")],
+            fetched={"tools": False, "placement": False, "tags": False, "storage": False})
+
+        eq(store.get_vm("vm-1")["state"], vst.S_PRECHECK_PASSED,
+           "a skipped phase must not look like a real change and clear the precheck")
+        eq(summary["precheck_cleared"], 0)
+        row = store.query_discovered(morefs=["vm-1"])[0]
+        eq(row["folder"], "Prod/Web", "placement skipped: old folder kept")
+        eq(row["datacenter"], "DC1")
+        eq(row["cluster"], "Cluster-A")
+        eq(row["tools_status"], "RUNNING (VMware Tools is running)", "tools skipped: old status kept")
+        eq(row["ip"], "10.0.0.5", "tools skipped: old IP kept")
+        facts = json.loads(row["facts_json"])
+        eq(facts.get("storage_compliance"), "COMPLIANT", "storage skipped: old compliance verdict kept")
+        eq(facts.get("storage_policies"), {"home": "pol-1"}, "storage skipped: old policy facts kept")
+        # The real risk a blanked value poses: it would become the drift *baseline*
+        # (vms.src_tools/src_folder), not a false "changed" verdict -- a later real
+        # Tools/folder change would then go undetected, and src_folder is what
+        # run --folder / select --folder filter on (query_vms).
+        vm_row = store.get_vm("vm-1")
+        eq(vm_row["src_folder"], "Prod/Web", "the drift baseline must not be blanked by a skipped phase")
+        eq(vm_row["src_tools"], "RUNNING (VMware Tools is running)",
+           "the Tools drift baseline must not be blanked by a skipped phase")
+        store.close()
+
+
+@test("a full discovery pass drops a facts key the new pass's _facts() no longer reports")
+def t_rediscovery_full_pass_drops_stale_facts_key():
+    from vcfaimport.vcenter import DiscoveredVm as D
+    with tempfile.TemporaryDirectory() as tmp:
+        store = _store(tmp)
+        store.upsert_discovered([D(moref="vm-1", name="web-01",
+                                   facts={"iso_connected": True, "storage_compliance": "COMPLIANT"})])
+        # A later full pass (storage fetched) whose facts dict no longer carries a key
+        # a hypothetical future _facts() once reported (simulated here directly, since
+        # today's _facts() always reports every key it has) must not let it stick --
+        # facts are replaced wholesale on a full pass, never merged.
+        store.upsert_discovered([D(moref="vm-1", name="web-01", facts={"storage_compliance": "COMPLIANT"})])
+        facts = json.loads(store.query_discovered(morefs=["vm-1"])[0]["facts_json"])
+        assert "iso_connected" not in facts, facts
+        store.close()
+
+
+@test("secrets_store never resolves outside VCFA_CONFIG_DIR while testing")
+def t_secrets_store_config_dir_isolated():
+    from vcfaimport import secrets_store
+    resolved = str(secrets_store._config_dir(create=False))
+    assert resolved.startswith(os.environ["VCFA_CONFIG_DIR"]), resolved
+    assert "VCFA_CONFIG_DIR" in os.environ and os.environ["VCFA_CONFIG_DIR"], \
+        "run_tests.py must set this before any test runs"
+
+
+@test("a saved account for the same vCenter under a different spelling still resolves; a different vCenter never does")
+def t_saved_credential_hint_matches_by_vcenter_not_user():
+    from vcfaimport import secrets_store, service
+    with tempfile.TemporaryDirectory() as tmp:
+        store = _store(tmp)
+        store.set_meta("vcenter", "vcenter.example.local")  # no vcenter_user recorded
+        try:
+            secrets_store.save("https://VCENTER.example.local/", "admin@vsphere.local", "s3cr3t")
+            hint = service.saved_credential_hint(store)
+            eq(hint, ("https://VCENTER.example.local/", "admin@vsphere.local"),
+               "a differently-spelled saved account for the same vCenter still resolves")
+            eq(secrets_store.load(*hint), "s3cr3t")
+
+            secrets_store.forget("https://VCENTER.example.local/", "admin@vsphere.local")
+            secrets_store.remember_last("vcenter-other.example.local", "admin@vsphere.local")
+            eq(service.saved_credential_hint(store), None,
+               "a saved account for a different vCenter must never be offered")
+        finally:
+            secrets_store.forget("https://VCENTER.example.local/", "admin@vsphere.local")
+            secrets_store.forget("vcenter-other.example.local", "admin@vsphere.local")
+        store.close()
+
+
+@test("_vcenter_client refuses a remembered credential for a vCenter other than the workspace's own cache")
+def t_vcenter_client_refuses_mismatched_cache():
+    with tempfile.TemporaryDirectory() as tmp:
+        c = _Console(tmp)
+        try:
+            with c.app.lock:
+                c.app.store.set_meta("vcenter", "vcenter-a.example")
+            c.app._vc_creds = {"server": "vcenter-b.example", "user": "admin", "password": "x"}
+            eq(c.app._vcenter_client(), None,
+               "a remembered credential for a different vCenter must be refused, not connected to")
+        finally:
+            c.close()
+
+
+@test("a saved-credential hint never crosses from one workspace's vCenter into another's")
+def t_saved_credential_hint_scoped_per_workspace():
+    from vcfaimport import secrets_store, service
+    orig_last = secrets_store.last_account
+    secrets_store.last_account = lambda: ("vcenter-a.example", "userA")
+    try:
+        with tempfile.TemporaryDirectory() as tmp_a, tempfile.TemporaryDirectory() as tmp_b, \
+                tempfile.TemporaryDirectory() as tmp_c:
+            store_b = _store(tmp_b)
+            store_b.set_meta("vcenter", "vcenter-b.example")
+            store_b.set_meta("vcenter_user", "userB")
+            eq(service.saved_credential_hint(store_b), ("vcenter-b.example", "userB"),
+               "a workspace with its own cache must use its own account, never the global last-saved one")
+            store_b.close()
+
+            store_c = _store(tmp_c)  # a brand-new workspace: nothing discovered yet
+            eq(service.saved_credential_hint(store_c), ("vcenter-a.example", "userA"),
+               "only a workspace with no cache of its own falls back to the machine-wide last account")
+            store_c.close()
+
+            store_a = _store(tmp_a)
+            store_a.set_meta("vcenter", "vcenter-a.example")
+            store_a.set_meta("vcenter_user", "userA")
+            eq(service.saved_credential_hint(store_a), ("vcenter-a.example", "userA"))
+            store_a.close()
+    finally:
+        secrets_store.last_account = orig_last
+
+
+@test("the live storage-policy recheck refuses a saved/env credential for the wrong vCenter")
+def t_live_recheck_refuses_mismatched_vcenter():
+    from vcfaimport.vcenter import normalize_server
+    with tempfile.TemporaryDirectory() as tmp:
+        store = _store(tmp)
+        store.set_meta("vcenter", "https://vcenter-b.example/")
+        # What cli.py's gate and web/api.py's _vcenter_client both do before trusting
+        # a resolved server for a live recheck.
+        for other in ("vcenter-a.example", "VCENTER-A.EXAMPLE", "http://vcenter-a.example"):
+            assert normalize_server(other) != normalize_server(store.get_meta("vcenter")), other
+        for same in ("vcenter-b.example", "VCENTER-B.EXAMPLE", "http://vcenter-b.example/"):
+            eq(normalize_server(same), normalize_server(store.get_meta("vcenter")), same)
+        store.close()
+
+
+@test("a VM discovered only on a skipped-storage pass has no policy facts and is held back")
+def t_rediscovery_skip_storage_new_vm_held_back():
+    from vcfaimport.vcenter import DiscoveredVm as D, storage_policy_findings
+    with tempfile.TemporaryDirectory() as tmp:
+        store = _store(tmp)
+        store.upsert_discovered([D(moref="vm-9", name="brand-new")],
+                                fetched={"tools": False, "placement": False, "tags": False})
+        row = store.query_discovered(morefs=["vm-9"])[0]
+        facts = json.loads(row["facts_json"])
+        assert "storage_compliance" not in facts, "a new VM has no storage facts until a full discover"
+        findings = storage_policy_findings(facts.get("storage_policies"), [], "ns-a", {}, {})
+        assert any(f["code"] == "never_read" for f in findings), findings
+        store.close()
+
+
+@test("e2e: a saved vCenter credential never crosses from one workspace into another's")
+def t_e2e_saved_credential_cross_workspace_isolation():
+    sys.path.insert(0, str(ROOT / "tools"))
+    import fake_vcenter
+    server_a, port_a = fake_vcenter.serve(count=3)
+    server_b, port_b = fake_vcenter.serve(count=4)
+    try:
+        with tempfile.TemporaryDirectory() as tmp_a, tempfile.TemporaryDirectory() as tmp_b, \
+                tempfile.TemporaryDirectory() as config_dir:
+            env = dict(os.environ, VCFA_CONFIG_DIR=config_dir)
+            for k in ("VCFA_VC_SERVER", "VCFA_VC_USER", "VCFA_VC_PASSWORD"):
+                env.pop(k, None)
+            cfg_a = _write_config(tmp_a)
+            cfg_b = _write_config(tmp_b)
+            url_a = "http://127.0.0.1:{}".format(port_a)
+            url_b = "http://127.0.0.1:{}".format(port_b)
+
+            _run_cli(["-c", cfg_a, "discover", "--vcenter", url_a, "--user", fake_vcenter.USER,
+                     "--password", fake_vcenter.PASSWORD], env, tmp_a)
+            _run_cli(["-c", cfg_a, "auth", "save", "--vcenter", url_a, "--user", fake_vcenter.USER,
+                     "--password", fake_vcenter.PASSWORD], env, tmp_a)
+
+            _run_cli(["-c", cfg_b, "discover", "--vcenter", url_b, "--user", fake_vcenter.USER,
+                     "--password", fake_vcenter.PASSWORD], env, tmp_b)
+            rows = json.loads(_run_cli(["-c", cfg_b, "browse", "--json"], env, tmp_b).stdout)
+            eq(len(rows), 4, "workspace B discovered its own vCenter")
+
+            # A bare discover in B must not silently reach into A's saved account:
+            # B's own vCenter has no saved credential of its own.
+            bare = _run_cli(["-c", cfg_b, "discover"], env, tmp_b, expect=6)
+            assert "password" in bare.stdout.lower(), bare.stdout
+    finally:
+        server_a.shutdown()
+        server_b.shutdown()
 
 
 @test("e2e: re-discovery removes VMs deleted from vCenter and reports renames and moves")
@@ -7754,6 +8034,11 @@ UNIT = [
     t_store_clear_campaign,
     t_activity_now, t_activity_timeline, t_web_activity,
     t_rediscovery_removed, t_rediscovery_guards, t_rediscovery_renamed_moved,
+    t_rediscovery_skip_phases_preserves_facts, t_rediscovery_skip_storage_new_vm_held_back,
+    t_rediscovery_full_pass_drops_stale_facts_key,
+    t_saved_credential_hint_scoped_per_workspace, t_live_recheck_refuses_mismatched_vcenter,
+    t_secrets_store_config_dir_isolated, t_saved_credential_hint_matches_by_vcenter_not_user,
+    t_vcenter_client_refuses_mismatched_cache,
     t_app_icon, t_status_child_blocking_condition, t_discovery_drift, t_precheck_max_age,
     t_run_members_left_over, t_place_new_vms, t_web_stage_next_wave, t_cli_stage_wave, t_wave_info, t_web_wave_info, t_cli_waves, t_status_child_vm_deleted,
     t_vcenter_portgroups,
@@ -7817,7 +8102,8 @@ E2E = [
     t_e2e_report, t_e2e_server_dry_run,
     t_e2e_discover, t_e2e_discover_storage_compliance,
     t_e2e_folders, t_e2e_folder_execution, t_e2e_discover_auth, t_e2e_rediscover,
-    t_e2e_rediscover_changes, t_e2e_web_rediscover,
+    t_e2e_rediscover_changes, t_e2e_web_rediscover, t_web_vcenter_auth_save_forget,
+    t_e2e_saved_credential_cross_workspace_isolation,
     t_e2e_tracker, t_e2e_tracker_retry,
     t_e2e_rollback, t_e2e_run_rollback_failed, t_e2e_rollback_wait_reports_stuck_step,
     t_e2e_rollback_nowait, t_e2e_rollback_held,

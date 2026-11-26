@@ -121,7 +121,8 @@ VIEWS.discover = view({
   title: 'Discover', sub: 'Step 1 · read the VM inventory from vCenter',
   init(v) {
     const vc = S.info.vcenter;
-    v.form = v.form || { server: vc.server || '', user: vc.user || '', password: '', insecure: false, powered_on: false, no_tools: false, concurrency: 12, remember: false, no_tags: false, allow_mass_removal: false };
+    v.form = v.form || { server: vc.server || '', user: vc.user || '', password: '', insecure: false, powered_on: false, no_tools: false, concurrency: 12, remember: false, no_tags: false, allow_mass_removal: false,
+      profile: 'full', no_placement: false, no_namespaces: false, no_subnets: false, no_storage_compliance: false, save_credentials: false };
   },
   async load(v) {
     const [o, d, r] = await Promise.all([GET('/api/overview'), GET('/api/discovered'), GET('/api/readiness')]);
@@ -150,14 +151,29 @@ VIEWS.discover = view({
               <small>Used for this discovery only; never stored.</small></label>
             <label class="field"><span>Parallel detail reads ${tip('concurrency')}</span><input class="input" type="number" min="1" max="32" id="f-conc" data-input="field" data-k="concurrency" value="${f.concurrency}"></label>
           </div>
-          <details class="opts" ${attr(v.optsOpen || f.powered_on || f.no_tools || f.insecure || f.no_tags || f.remember || f.allow_mass_removal, 'open')} data-toggle="optsOpen"><summary>Options</summary>
+          <label class="field"><span>Discovery profile ${tip('discover_profile')}</span>
+            <select class="input" data-change="profile">
+              <option value="full" ${attr(f.profile !== 'refresh', 'selected')}>Full -- everything, every time</option>
+              <option value="refresh" ${attr(f.profile === 'refresh', 'selected')}>Refresh -- skip storage policy & tags, for a quick re-sync</option>
+            </select></label>
+          <details class="opts" ${attr(v.optsOpen || f.powered_on || f.no_tools || f.no_placement || f.insecure || f.no_tags
+              || f.no_namespaces || f.no_subnets || f.no_storage_compliance || f.remember || f.allow_mass_removal, 'open')} data-toggle="optsOpen"><summary>Options</summary>
             <div class="stack mt-s" style="gap:10px">
               <label class="check"><input type="checkbox" data-change="field" data-k="powered_on" ${attr(f.powered_on, 'checked')}> Powered-on VMs only ${tip('powered_on')}</label>
               <label class="check"><input type="checkbox" data-change="field" data-k="no_tools" ${attr(f.no_tools, 'checked')}> Skip the VM Tools check ${tip('no_tools')}</label>
-              <label class="check"><input type="checkbox" data-change="field" data-k="insecure" ${attr(f.insecure, 'checked')}> Skip TLS verification ${tip('insecure')}</label>
+              <label class="check"><input type="checkbox" data-change="field" data-k="no_placement" ${attr(f.no_placement, 'checked')}> Skip folder/cluster placement ${tip('no_placement')}</label>
               <label class="check"><input type="checkbox" data-change="field" data-k="no_tags" ${attr(f.no_tags, 'checked')}> Skip vCenter tags ${tip('no_tags')}</label>
+              <label class="check"><input type="checkbox" data-change="field" data-k="no_namespaces" ${attr(f.no_namespaces, 'checked')}> Skip the namespace list ${tip('no_namespaces')}</label>
+              <label class="check"><input type="checkbox" data-change="field" data-k="no_subnets" ${attr(f.no_subnets, 'checked')}> Skip each namespace's subnets ${tip('no_subnets')}</label>
+              <label class="check"><input type="checkbox" data-change="field" data-k="no_storage_compliance" ${attr(f.no_storage_compliance, 'checked')}> Skip storage-policy compliance ${tip('no_storage_compliance')}
+                <span class="muted small">(2 fewer vCenter calls per VM -- the biggest single cost on a large inventory)</span></label>
+              <label class="check"><input type="checkbox" data-change="field" data-k="insecure" ${attr(f.insecure, 'checked')}> Skip TLS verification ${tip('insecure')}</label>
               <label class="check"><input type="checkbox" data-change="field" data-k="remember" ${attr(f.remember, 'checked')}> Keep these credentials in memory for post-import verification ${tip('remember')}
                 <span class="muted small">(never written to disk; gone when the console stops)</span></label>
+              ${S.info.me.role === 'admin' && S.info.features.saved_auth_available ? html`
+              <label class="check"><input type="checkbox" data-change="field" data-k="save_credentials" ${attr(f.save_credentials, 'checked')}> Save this credential to this machine ${tip('save_credentials')}
+                <span class="muted small">(admin only -- OS secret store, not a file; lets discover and the import gate skip the password next time)</span></label>
+              ${S.info.features.vcenter_password_saved ? html`<a role="button" class="small" data-act="forgetVcAuth">Forget the saved credential</a>` : ''}` : ''}
               <label class="check"><input type="checkbox" data-change="field" data-k="allow_mass_removal" ${attr(f.allow_mass_removal, 'checked')}> Allow mass removal ${tip('mass_removal')}
                 <span class="muted small">(remove VMs gone from vCenter even when that is more than half the inventory)</span></label>
             </div></details>
@@ -195,12 +211,42 @@ VIEWS.discover = view({
   act: {
     field(t, e, v) { v.form[t.dataset.k] = t.type === 'checkbox' ? t.checked : t.value; if (t.type === 'checkbox') v.render(); },
     optsOpen(t, e, v) { v.optsOpen = t.open; },
+    // Sets the profile's bundled defaults onto the plain checkboxes, which stay the
+    // single source of truth sent to /api -- so ticking one back off after picking
+    // "Refresh" is still possible, it just stops matching either named profile.
+    profile(t, e, v) {
+      v.form.profile = t.value;
+      const refresh = t.value === 'refresh';
+      v.form.no_tags = refresh;
+      v.form.no_storage_compliance = refresh;
+      v.render();
+    },
     async discover(t, e, v) {
       const f = v.form;
       if (!f.server || !f.user) { toast('Server and user are required', '', 'warn'); return; }
-      if (!f.password && !S.info.vcenter.password_from_env) { toast('Enter the vCenter password', '', 'warn'); $('#f-pass').focus(); return; }
+      // A saved password only covers the exact account it was saved for -- if the
+      // fields still match what /api/info prefilled from it, no need to ask again;
+      // the server is the real authority either way and will say clearly if not.
+      const savedCovers = S.info.features.vcenter_password_saved
+        && f.server === S.info.vcenter.server && f.user === S.info.vcenter.user;
+      if (!f.password && !S.info.vcenter.password_from_env && !savedCovers) {
+        toast('Enter the vCenter password', '', 'warn'); $('#f-pass').focus(); return;
+      }
+      if (f.save_credentials && f.password) {
+        try {
+          await POST('/api/vcenter/auth/save', { server: f.server, user: f.user, password: f.password, insecure: f.insecure });
+          toast('Credential saved to this machine', '', 'ok');
+        } catch (err) { toast('Not saved', err.message, 'bad'); }
+      }
       const job = await startJob('discover', Object.assign({}, f, { concurrency: parseInt(f.concurrency, 10) || 12 }));
-      if (job) { f.password = ''; v.render(); }
+      if (job) { f.password = ''; f.save_credentials = false; v.render(); }
+    },
+    async forgetVcAuth(t, e, v) {
+      const ok = await modal({ title: 'Forget the saved vCenter credential?', confirm: 'Forget it', danger: true,
+        body: html`<p>Future discoveries and the import gate will ask for a password again.</p>` });
+      if (!ok) return;
+      try { await POST('/api/vcenter/auth/forget', {}); toast('Saved credential removed', '', 'ok'); S.info = await GET('/api/info'); v.render(); }
+      catch (err) { toast('Could not remove it', err.message, 'bad'); }
     },
   },
 });
@@ -1466,7 +1512,7 @@ VIEWS.execute = view({
             <div class="card-b">${o.verify ? html`<div class="row wrap" style="gap:14px"><span>${verifyTag('ok')} <b>${n(o.verify.ok || 0)}</b></span><span>${verifyTag('fail')} <b>${n(o.verify.fail || 0)}</b></span>
               <span>${verifyTag('warn')} <b>${n(o.verify.warn || 0)}</b></span><span class="muted">not checked <b>${n(o.verify.none || 0)}</b></span></div>` : ''}
               <p class="small muted mb-0">${S.info.features.verify_after_import ? 'Runs automatically after each import.' : 'Turn on "Verify after import" in Settings to run it after every import.'}
-              ${S.info.features.vcenter_remembered || S.info.vcenter.password_from_env ? '' : ' Without a vCenter session only ping and port checks run: tick "keep credentials" on Discover.'}</p></div>
+              ${S.info.features.vcenter_remembered || S.info.vcenter.password_from_env || S.info.features.vcenter_password_saved ? '' : ' Without a vCenter session only ping and port checks run: tick "keep credentials" on Discover, or save one.'}</p></div>
             <div class="card-f"><button class="btn" data-act="verify" data-unverified="1" ${attr(!!job || !(o.verify && o.verify.none), 'disabled')}>${icon('check')} Verify ${n((o.verify && o.verify.none) || 0)} unchecked</button>
               <button class="btn ghost" data-act="verify" ${attr(!!job, 'disabled')}>Re-verify all</button></div></div>`, o.verify && o.verify.fail ? 'warn' : '') : ''}
       ${(o.wave_cleanup || []).length ? flowSec(num(), waveCleanupCard(o.wave_cleanup, job), waveCleanupState(o.wave_cleanup), 'sec-cleanup') : ''}

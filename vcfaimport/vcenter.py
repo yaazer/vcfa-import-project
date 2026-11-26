@@ -18,6 +18,7 @@ import re
 import ssl
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -105,16 +106,35 @@ class FolderNode:
     root: bool = False
 
 
+def normalize_server(server: Optional[str]) -> str:
+    """A server string without scheme, trailing slash or case, for comparing two
+    spellings of the same vCenter (e.g. before trusting a saved or env credential
+    for a live recheck against a cache that came from a specific one)."""
+    raw = (server or "").strip().rstrip("/")
+    return raw.split("://", 1)[-1].lower()
+
+
 def resolve_credentials(
     server: Optional[str],
     user: Optional[str],
     password: Optional[str],
     prompt: bool = True,
+    saved_account: Optional[Tuple[str, str]] = None,
 ) -> tuple:
-    """Fill in server/user/password from flags, then environment, then a prompt."""
+    """Fill in server/user/password: flags, then environment, then `saved_account`
+    (if neither flags nor env name one) for server/user, then a saved credential
+    (`secrets_store`, opt-in -- see `auth save`) for whichever server/user that
+    leaves, then an interactive prompt.
+
+    `saved_account` is the caller's to scope correctly -- it must never be a
+    different workspace's last-used account once this one already has a vCenter
+    of its own (morefs are only unique within one vCenter); see
+    `service.saved_credential_hint`. This function has no workspace of its own to
+    check that against, so it trusts whatever the caller passes."""
     server = server or os.environ.get(ENV_SERVER)
     user = user or os.environ.get(ENV_USER)
-    password = password or os.environ.get(ENV_PASSWORD)
+    if not server and not user and saved_account:
+        server, user = saved_account
 
     if not server:
         raise VCenterError(
@@ -122,10 +142,15 @@ def resolve_credentials(
     if not user:
         raise VCenterError(
             "no vCenter user given; pass --user or set {}".format(ENV_USER))
+    password = password or os.environ.get(ENV_PASSWORD)
+    if not password:
+        from . import secrets_store
+        password = secrets_store.load(server, user)
     if not password:
         if not prompt or not sys.stdin or not sys.stdin.isatty():
             raise VCenterError(
-                "no vCenter password available; set {} (or run interactively)".format(ENV_PASSWORD))
+                "no vCenter password available; set {}, run `auth save`, or run interactively"
+                .format(ENV_PASSWORD))
         import getpass
         password = getpass.getpass("Password for {}@{}: ".format(user, server))
     return server, user, password
@@ -1004,9 +1029,14 @@ def discover(
     """Pull the full VM inventory. One list call, then details in parallel."""
     say = log or (lambda msg: None)
 
+    def timed(label: str, start: float) -> None:
+        say("  [{}] {:.1f}s".format(label, time.perf_counter() - start))
+
     say("listing virtual machines...")
+    t0 = time.perf_counter()
     listing = client.list_vms(power_state=power_state)
     say("  {} VM(s) returned".format(len(listing)))
+    timed("list", t0)
     if not listing:
         return []
 
@@ -1017,14 +1047,17 @@ def discover(
         # Kept by the caller, so portgroup fields can suggest every portgroup --
         # including ones no discovered VM uses yet.
         extras["networks"] = [{"name": n["name"], "type": n["type"]} for n in network_list if n["name"]]
+        t0 = time.perf_counter()
         read_namespace_catalog(client, extras, with_namespaces=with_namespaces, with_subnets=with_subnets,
                                with_storage_compliance=with_storage_compliance,
                                policy_namespaces=policy_namespaces, concurrency=concurrency, say=say)
+        timed("namespace/subnet/policy catalog", t0)
 
     folder_of: Dict[str, str] = {}
     dc_of: Dict[str, str] = {}
     cluster_of: Dict[str, str] = {}
     if with_placement:
+        t0 = time.perf_counter()
         tree = client.folder_tree()
         for node in tree:
             # The `folders` filter returns a folder's direct members only, so
@@ -1039,6 +1072,7 @@ def discover(
                 cluster_of[moref] = name
         say("  placement resolved: {} folder(s) across {} datacenter(s), {} cluster(s)".format(
             sum(1 for n in tree if not n.root), len({n.datacenter for n in tree}), len(clusters)))
+        timed("placement (scales with folders, not VMs)", t0)
 
     hosts = client.hosts()
     total = len(listing)
@@ -1083,18 +1117,24 @@ def discover(
         return vm
 
     workers = max(1, min(int(concurrency), 32))
-    say("  reading VM details with {} worker(s)...".format(workers))
+    say("  reading VM details with {} worker(s)...{}".format(
+        workers, " (incl. storage policy: 2 calls/VM)" if with_storage_compliance else ""))
+    t0 = time.perf_counter()
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for vm in pool.map(fetch, listing):
             if vm is not None:
                 results.append(vm)
+    extra = "+".join(label for label, on in (("storage", with_storage_compliance), ("tools", with_tools)) if on)
+    timed("VM detail{} ({} VM(s))".format("+" + extra if extra else "", len(results)), t0)
 
     if with_tags and results:
         say("  reading vCenter tags...")
+        t0 = time.perf_counter()
         tags = client.attached_tags([v.moref for v in results], log=say)
         for vm in results:
             vm.tags = tags.get(vm.moref, [])
         if tags:
             say("  {} VM(s) carry tags".format(sum(1 for v in results if v.tags)))
+        timed("tags", t0)
     results.sort(key=lambda v: (v.name or "").lower())
     return results

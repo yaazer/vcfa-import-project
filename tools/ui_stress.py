@@ -35,6 +35,11 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 
+# Never let this demo console read or write the real OS secret store / last-used
+# account (secrets_store.py) -- it would otherwise pre-fill Discover's form with
+# whoever's real credential is saved on this machine.
+os.environ["VCFA_CONFIG_DIR"] = tempfile.mkdtemp(prefix="vcfa-config-")
+
 import fake_vcenter  # noqa: E402
 from vcfaimport.config import Config  # noqa: E402
 from vcfaimport.web import server as web_server  # noqa: E402
@@ -242,6 +247,38 @@ const SCENARIOS = {
     check('waves board escapes names', noInjection());
     await open('stage');
     check('stage preview escapes names', noInjection());
+  },
+
+  async discoverProfile() {
+    await open('discover');
+    // Each render rebuilds this section's markup, so every element is re-queried
+    // fresh right before use -- a captured reference from before a render can end
+    // up detached, and a change event on a detached node never reaches the page's
+    // document-level delegation (see wireEvents in core.js).
+    const profileSel = () => document.querySelector('select[data-change="profile"]');
+    const tagsBox = () => document.querySelector('[data-k="no_tags"]');
+    const spBox = () => document.querySelector('[data-k="no_storage_compliance"]');
+    const placementBox = () => document.querySelector('[data-k="no_placement"]');
+    const setProfile = (v) => { const el = profileSel(); el.value = v; el.dispatchEvent(new Event('change', { bubbles: true })); };
+
+    check('discovery profile selector renders', profileSel());
+    if (!profileSel()) return;
+    check('defaults to full', profileSel().value !== 'refresh');
+    check('no phase ticked by default', !tagsBox().checked && !spBox().checked);
+    setProfile('refresh');
+    await sleep(50);
+    check('"refresh" ticks skip-tags', tagsBox().checked);
+    check('"refresh" ticks skip-storage-compliance', spBox().checked);
+    check('"refresh" leaves placement untouched', !placementBox().checked);
+    click(placementBox());
+    await sleep(50);
+    check('an explicit box still ticks on top of a profile', placementBox().checked);
+    setProfile('full');
+    await sleep(50);
+    check('switching back to "full" un-ticks the profile-bundled boxes',
+      !tagsBox().checked && !spBox().checked);
+    check('discover view never broke', !brokeView());
+    check('no markup injected', noInjection());
   },
 
   async select() {
@@ -1670,7 +1707,7 @@ def run_chrome(chrome, url, profile, size, budget):
     return json.loads(html.unescape(m.group(1)))
 
 
-SCENARIOS = ["pages", "hostile", "select", "storage", "stage", "waves", "drawers", "execute",
+SCENARIOS = ["pages", "hostile", "discoverProfile", "select", "storage", "stage", "waves", "drawers", "execute",
              "resilience", "token", "signin", "theme", "palette", "stream", "govern", "help", "flow", "reset", "terms"]
 
 

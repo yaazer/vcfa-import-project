@@ -419,6 +419,78 @@ nothing is removed: that is far more often an account that lost sight of part of
 than an estate halved overnight. Check the account's permissions, or pass
 `--allow-mass-removal` (console: *Options → Allow mass removal*) if they really are gone.
 
+### Refreshing a large inventory without reading everything again
+
+Discovery is six independent phases: VM details, the per-VM Tools/IP check,
+folder/cluster placement, vCenter tags, the Supervisor namespace/subnet catalog,
+and -- the most expensive one -- each VM's storage-policy compliance (two extra
+REST calls per VM). Any phase can be skipped on its own:
+
+```bash
+vcfa-import discover --no-storage-compliance    # skip the 2-calls-per-VM storage-policy read
+vcfa-import discover --no-placement             # keep each VM's last known folder/cluster
+vcfa-import discover --no-tags --no-namespaces --no-subnets
+```
+
+For a routine re-sync between full discoveries -- a few VMs added or changed,
+nothing that needs a fresh storage-policy or tag read -- `--profile refresh` (console:
+the *Discovery profile* dropdown) bundles the two priciest, least time-sensitive
+phases off at once:
+
+```bash
+vcfa-import discover --profile refresh    # same as --no-tags --no-storage-compliance
+```
+
+A skipped phase never erases what the last full discover knew: a VM keeps its last
+known Tools status, placement, tags and storage-policy verdict instead of those
+being blanked out, and a precheck a skipped phase has nothing new to say about stays
+passed. A VM discovered for the first time *only* on a skipped-storage pass is the
+one exception -- it has no storage-policy facts yet, so it is held back ("Storage
+policy not read") until a full discover reads them. This is safe to rely on only
+because of the live recheck `precheck`/`run` already does at the gate right before
+import (`storage_compliance_enforce`) -- which needs vCenter credentials. See
+**Saving a vCenter credential** below so that recheck can run unattended.
+
+An explicit `--no-*` flag always skips its phase too, on top of whichever profile
+is chosen; there is no flag to force a profile-skipped phase back on short of using
+`--profile full` (the default).
+
+### Saving a vCenter credential
+
+By default a vCenter password is **never written to disk**: `--vcenter/--user/--password`,
+then `VCFA_VC_SERVER`/`VCFA_VC_USER`/`VCFA_VC_PASSWORD`, then an interactive prompt,
+every time. `auth save` is the one opt-in exception, through the operating system's
+own secret store -- never a custom cipher, never a plain or obfuscated file:
+
+```bash
+vcfa-import auth save --vcenter vcenter.example.local --user administrator@vsphere.local
+vcfa-import discover                 # no --vcenter/--user/--password needed now
+vcfa-import auth forget              # remove it again
+```
+
+Windows stores it with DPAPI (`CryptProtectData`), decryptable only by the same
+signed-in Windows account; Linux goes through the desktop/session keyring via
+`secret-tool` (install `libsecret-tools` or your distribution's equivalent --
+`secret-tool` also needs a running desktop/session keyring, so it still refuses
+cleanly on a headless jump box with no D-Bus session). Anywhere neither exists,
+`auth save` refuses outright -- there is no weaker fallback. A saved credential is
+tried after flags and environment variables, before any prompt, so a scheduled or
+unattended `discover`/`run` can use one without anything else changing.
+
+**A saved credential never crosses between workspaces.** Once a workspace has
+discovered before, only the vCenter and user it last used are ever tried for it --
+never a different workspace's saved account, even if that one was saved more
+recently (morefs are only unique within one vCenter, so using the wrong one could
+judge the wrong VMs' storage policies). Only a brand-new workspace that has not
+discovered anything yet falls back to whichever account was saved most recently on
+the machine. A bare `discover` in a workspace with its own vCenter but no saved
+credential of its own still asks for a password, rather than silently reaching into
+another workspace's.
+
+In the console, saving (and forgetting) a credential is an admin-only action on the
+Discover page, next to "Keep these credentials in memory" (which stays session-only,
+unchanged).
+
 ### Collect by folder
 
 VM folders are the unit of collection. Discovery walks the folder tree, so

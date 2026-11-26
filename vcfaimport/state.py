@@ -1037,7 +1037,7 @@ class Store:
         return list(self.conn.execute(sql, params).fetchall())
 
     # ------------------------------------------------------ discovered
-    def upsert_discovered(self, vms: Sequence[Any]) -> Dict[str, Any]:
+    def upsert_discovered(self, vms: Sequence[Any], *, fetched: Optional[Dict[str, bool]] = None) -> Dict[str, Any]:
         """Merge a vCenter discovery pass, preserving any existing selection.
 
         A moref survives a rename and a move between folders, so those VMs are
@@ -1047,7 +1047,33 @@ class Store:
 
         A queued VM that changed since its facts were recorded is "drifted"; one
         that had passed precheck goes back to pending ("precheck_cleared").
+
+        `fetched` says which phases this pass actually read -- "tools", "placement",
+        "tags", "storage" (default, when omitted: every phase ran, the historical
+        full-discovery behaviour). A phase this pass skipped leaves `DiscoveredVm` at
+        its dataclass default ("", [], {}), and that default must never overwrite a
+        real value a previous pass recorded. The actual damage a blank value would do
+        is not a false "Tools/folder changed" (`_provenance_from_discovery` only flags
+        a change when *both* the old and new values are non-empty, so a blank new
+        value is never flagged) -- it is **losing the drift baseline silently**:
+        `_provenance_from_discovery` copies `discovered.tools_status`/`folder` onto
+        `vms.src_tools`/`src_folder` right after this runs, so a blanked value becomes
+        the new baseline, and a later *real* Tools or folder change then goes
+        undetected against that blank. `src_folder` is also what `run --folder` /
+        `select --folder` filter on (`query_vms`), so a blanked one silently drops the
+        VM out of every folder-scoped command too. Storage facts
+        (`facts["storage_compliance"/"storage_policies"]`) are handled explicitly
+        below rather than by a blanket facts-dict merge: a merge would let any future
+        `_facts()` key that is sometimes left out (rather than emitted empty/False)
+        stick around after its condition clears, so a full pass still replaces
+        `facts` wholesale and only the two storage keys are copied back from the old
+        value when "storage" was not fetched.
         """
+        fetched = fetched or {}
+        want_tools = fetched.get("tools", True)
+        want_storage = fetched.get("storage", True)
+        want_placement = fetched.get("placement", True)
+        want_tags = fetched.get("tags", True)
         summary: Dict[str, Any] = {"added": 0, "updated": 0, "renamed": [], "moved": [],
                                    "drifted": 0, "precheck_cleared": 0}
         cleared: List[Tuple[str, str]] = []
@@ -1056,11 +1082,31 @@ class Store:
             nics = d.get("nics", [])
             networks = ",".join(
                 n.get("network_name") or n.get("network_id") or "" for n in nics)
-            extra = (json.dumps(d.get("tags") or []), json.dumps(d.get("facts") or {}),
-                     d.get("ip") or "")
             existing = self.conn.execute(
-                "SELECT moref, name, folder, datacenter FROM discovered WHERE moref=?",
+                "SELECT moref, name, folder, datacenter, cluster, tools_status, tags_json,"
+                " facts_json, ip FROM discovered WHERE moref=?",
                 (d["moref"],)).fetchone()
+            if existing and not want_tools:
+                tools_status, ip = existing["tools_status"], existing["ip"]
+            else:
+                tools_status, ip = d.get("tools_status", ""), d.get("ip") or ""
+            if existing and not want_placement:
+                folder, datacenter, cluster = existing["folder"], existing["datacenter"], existing["cluster"]
+            else:
+                folder, datacenter, cluster = d.get("folder", ""), d.get("datacenter", ""), d.get("cluster", "")
+            tags_json = (existing["tags_json"] if existing and not want_tags
+                        else json.dumps(d.get("tags") or []))
+            # A full replace, not a merge: an un-fetched key must disappear if _facts()
+            # ever stops reporting it (never silently stick from an older pass). The
+            # two storage keys are the one deliberate exception, copied back by name.
+            new_facts = dict(d.get("facts") or {})
+            if existing and not want_storage:
+                old_facts = json.loads(existing["facts_json"] or "{}") if existing["facts_json"] else {}
+                for key in ("storage_compliance", "storage_policies"):
+                    if key in old_facts and key not in new_facts:
+                        new_facts[key] = old_facts[key]
+            extra = (tags_json, json.dumps(new_facts), ip)
+            d["folder"], d["datacenter"], d["cluster"], d["tools_status"] = folder, datacenter, cluster, tools_status
             renamed_from = None
             if existing:
                 new_name = d.get("name", "")

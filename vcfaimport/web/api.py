@@ -196,9 +196,12 @@ class WebApp:
 
     # ================================================================ info
     def info(self, q, body) -> Dict[str, Any]:
+        from .. import secrets_store
         c = self.cfg
         with self.lock:
             vcenter_meta = self.store.get_meta("vcenter")
+            hint = service.saved_credential_hint(self.store)
+        saved_password = bool(hint and secrets_store.has_saved(*hint))
         return {
             "version": __version__,
             "config_path": self.config_path,
@@ -219,8 +222,8 @@ class WebApp:
                 "subnet_api_group": c.subnet_api_group,
             },
             "vcenter": {
-                "server": os.environ.get(ENV_SERVER) or vcenter_meta or "",
-                "user": os.environ.get(ENV_USER) or "",
+                "server": os.environ.get(ENV_SERVER) or vcenter_meta or (hint[0] if hint else ""),
+                "user": os.environ.get(ENV_USER) or (hint[1] if hint else ""),
                 "password_from_env": bool(os.environ.get(ENV_PASSWORD)),
             },
             "maps": {"folder": self.folder_map_path, "network": self.network_map_path, "tag": self.tag_map_path},
@@ -229,7 +232,11 @@ class WebApp:
                          "app_together": c.app_together, "verify_after_import": c.verify_after_import,
                          "readiness_exclude_blocked": c.readiness_exclude_blocked,
                          "notify_channels": len(c.notify or []),
-                         "vcenter_remembered": self._vc_creds is not None},
+                         "vcenter_remembered": self._vc_creds is not None,
+                         "saved_auth_available": secrets_store.available(),
+                         # Scoped to this workspace's own vCenter (service.saved_credential_hint) --
+                         # never says yes because some *other* workspace has one saved.
+                         "vcenter_password_saved": saved_password},
             "states": report.STATE_ORDER,
             "state_labels": report.STATE_LABEL,
         }
@@ -875,14 +882,24 @@ class WebApp:
 
     def _job_catalog(self, body: Dict[str, Any]) -> Job:
         """Read namespaces, subnets and per-namespace storage policies from vCenter, no VMs. Uses the
-        credentials typed here, else the ones remembered from Discover or in the environment."""
+        credentials typed here, else the ones remembered from Discover, saved for this workspace's
+        own vCenter (service.saved_credential_hint), or in the environment."""
+        from .. import secrets_store
         from ..vcenter import VCenterClient, VCenterError
         creds = self._vc_creds or {}
         server = (body.get("server") or creds.get("server") or os.environ.get(ENV_SERVER) or "").strip()
         user = (body.get("user") or creds.get("user") or os.environ.get(ENV_USER) or "").strip()
+        if not (server and user):
+            with self.lock:
+                hint = service.saved_credential_hint(self.store)
+            if hint:
+                server, user = server or hint[0], user or hint[1]
         password = body.get("password") or creds.get("password") or os.environ.get(ENV_PASSWORD) or ""
+        if not password and server and user:
+            password = secrets_store.load(server, user) or ""
         if not (server and user and password):
-            raise ApiError(400, "vCenter credentials are needed: run Discover once with 'remember' ticked, or "
+            raise ApiError(400, "vCenter credentials are needed: run Discover once with 'remember' ticked, "
+                                "save one for this workspace (Discover's 'Save this credential'), or "
                                 "start the console with {}/{}/{} set".format(ENV_SERVER, ENV_USER, ENV_PASSWORD))
         insecure = bool(body.get("insecure", creds.get("insecure")))
         concurrency = _int(body.get("concurrency"), default=12, minimum=1)
@@ -906,30 +923,37 @@ class WebApp:
         return self._start("catalog", "Read namespaces & storage policies from vCenter", {"server": server}, run)
 
     def _job_discover(self, body: Dict[str, Any]) -> Job:
+        from .. import secrets_store
         server = (body.get("server") or os.environ.get(ENV_SERVER) or "").strip()
         user = (body.get("user") or os.environ.get(ENV_USER) or "").strip()
-        password = body.get("password") or os.environ.get(ENV_PASSWORD) or ""
+        if not (server and user):
+            # Only this workspace's own saved/last-discovered account, never another
+            # workspace's -- see service.saved_credential_hint.
+            with self.lock:
+                hint = service.saved_credential_hint(self.store)
+            if hint:
+                server, user = server or hint[0], user or hint[1]
         if not server or not user:
             raise ApiError(400, "vCenter server and user are required")
+        password = body.get("password") or os.environ.get(ENV_PASSWORD) or ""
         if not password:
-            raise ApiError(400, "a password is required (or set {} before starting the "
-                                "console)".format(ENV_PASSWORD))
+            password = secrets_store.load(server, user) or ""
+        if not password:
+            raise ApiError(400, "a password is required (or set {}, or save one for {}@{} first)"
+                                .format(ENV_PASSWORD, user, server))
         insecure = bool(body.get("insecure"))
         if body.get("remember"):
             self._vc_creds = {"server": server, "user": user, "password": password, "insecure": insecure}
-        opts = {
-            "power_state": "POWERED_ON" if body.get("powered_on") else None,
-            "with_tools": not body.get("no_tools"),
-            "with_placement": not body.get("no_placement"),
-            "with_tags": not body.get("no_tags"),
-            "with_namespaces": not body.get("no_namespaces"),
-            "with_subnets": not body.get("no_subnets"),
-            "with_storage_compliance": not body.get("no_storage_compliance"),
-            "concurrency": _int(body.get("concurrency"), default=12, minimum=1),
-        }
+        profile = body.get("profile") or "full"
+        flags = service.discovery_flags(
+            profile, no_tools=bool(body.get("no_tools")), no_placement=bool(body.get("no_placement")),
+            no_tags=bool(body.get("no_tags")), no_namespaces=bool(body.get("no_namespaces")),
+            no_subnets=bool(body.get("no_subnets")), no_storage_compliance=bool(body.get("no_storage_compliance")))
+        opts = dict(flags, power_state="POWERED_ON" if body.get("powered_on") else None,
+                    concurrency=_int(body.get("concurrency"), default=12, minimum=1))
         timeout = _int(body.get("timeout"), default=60, minimum=5)
         allow_mass_removal = bool(body.get("allow_mass_removal"))
-        params = {"server": server, "user": user, "insecure": insecure,
+        params = {"server": server, "user": user, "insecure": insecure, "profile": profile,
                   "powered_on": bool(body.get("powered_on")), "no_tools": bool(body.get("no_tools")),
                   "concurrency": opts["concurrency"], "allow_mass_removal": allow_mass_removal}
 
@@ -947,16 +971,21 @@ class WebApp:
                     d, t, "VM details read"), log=job.log, extras=extras,
                     policy_namespaces=queued_namespaces, **opts)
                 with self._job_workspace(job) as ws:
-                    summary = ws.store.upsert_discovered(vms)
+                    summary = ws.store.upsert_discovered(vms, fetched={
+                        "tools": opts["with_tools"], "placement": opts["with_placement"],
+                        "tags": opts["with_tags"], "storage": opts["with_storage_compliance"]})
                     # before meta "vcenter" moves to this server: it tells which vCenter the cache came from
                     rec = service.reconcile_discovery(
                         ws.store, client, vms, server, power_state=opts["power_state"],
                         concurrency=opts["concurrency"], allow_mass_removal=allow_mass_removal, log=job.log)
-                    service.record_discovery(ws.store, server, extras)
+                    service.record_discovery(ws.store, server, extras,
+                                             phases={p: opts[p] for p in service.DISCOVERY_PHASES})
                     ws.store.set_meta("vcenter", server)
+                    ws.store.set_meta("vcenter_user", user)
                     ws.store.set_meta("discovered_at", _local_now())
                     counts = ws.store.discovered_counts()
                     kept_namespaces = ws.store.get_meta("vc_namespaces")
+                    stamps = ws.store.get_meta("vc_phase_read_at") or {}
                     policy_lines = (service.storage_policy_report(ws.store)
                                     if opts["with_storage_compliance"] else [])
             finally:
@@ -978,6 +1007,9 @@ class WebApp:
                 job.log("  {} VM(s) have no network adapters".format(no_nics))
             if stale:
                 job.log("  {} VM(s) are not running VM Tools (likely precheck failures)".format(stale))
+            elif not opts["with_tools"]:
+                job.log("  VM Tools not checked this pass -- each VM keeps its last known status"
+                        + (" (last read {})".format(stamps["with_tools"]) if stamps.get("with_tools") else ""))
             if opts["with_storage_compliance"]:
                 noncompliant = sum(1 for v in vms if not storage_compliance_ok(v.facts.get("storage_compliance")))
                 if noncompliant:
@@ -986,6 +1018,11 @@ class WebApp:
                             "see Readiness".format(noncompliant))
                 for line in policy_lines:
                     job.log(line)
+            else:
+                job.log("  storage-policy compliance not read this pass -- VMs keep their last known verdict"
+                        + (" (last read {})".format(stamps["with_storage_compliance"])
+                           if stamps.get("with_storage_compliance") else "")
+                        + "; a VM discovered only now has none and is held back until a full discover")
             if opts["with_namespaces"]:
                 ns = extras.get("namespaces")
                 if ns is not None:
@@ -1079,8 +1116,8 @@ class WebApp:
                         job.log("vCenter connected for a live storage-policy recheck at each "
                                 "wave's submission")
                     else:
-                        job.log("no vCenter credentials remembered; the import gate uses each "
-                                "VM's last-known storage-policy compliance from discover instead "
+                        job.log("no vCenter credentials remembered or saved; the import gate uses "
+                                "each VM's last-known storage-policy compliance from discover instead "
                                 "of a fresh recheck")
                 try:
                     totals = service.run_stage(
@@ -1461,13 +1498,34 @@ class WebApp:
         service.notify_run(self.cfg, job.kind, job.title, job.status, result, actor=job.user)
 
     def _vcenter_client(self, log=None):
-        """A connected vCenter client from the remembered or environment credentials, or None."""
-        from ..vcenter import VCenterClient, VCenterError
+        """A connected vCenter client from the remembered, saved or environment credentials, or
+        None. Saved credentials (opt-in, `secrets_store`, scoped to this workspace's own vCenter
+        -- see `service.saved_credential_hint`) are what let a live storage-policy recheck happen
+        automatically after a 'refresh' discovery pass skipped it, with nobody re-entering a
+        password -- CLI and console share this fallback order so they cannot diverge. Never
+        connects to a vCenter other than the one this workspace's cache came from: morefs are
+        only unique within one vCenter, so a mismatched client would judge the wrong VMs."""
+        from .. import secrets_store
+        from ..vcenter import VCenterClient, VCenterError, normalize_server
         creds = self._vc_creds or {}
         server = creds.get("server") or os.environ.get(ENV_SERVER)
         user = creds.get("user") or os.environ.get(ENV_USER)
         password = creds.get("password") or os.environ.get(ENV_PASSWORD)
+        if not (server and user):
+            with self.lock:
+                hint = service.saved_credential_hint(self.store)
+            if hint:
+                server, user = server or hint[0], user or hint[1]
+        if not password and server and user:
+            password = secrets_store.load(server, user)
         if not (server and user and password):
+            return None
+        with self.lock:
+            cached_vcenter = self.store.get_meta("vcenter")
+        if cached_vcenter and normalize_server(server) != normalize_server(cached_vcenter):
+            if log:
+                log("  (vCenter checks skipped: {} is not the vCenter this cache came from "
+                    "({}))".format(server, cached_vcenter))
             return None
         try:
             client = VCenterClient(server, user, password, insecure=bool(creds.get("insecure")), log=log)
@@ -1477,6 +1535,57 @@ class WebApp:
             if log:
                 log("  (vCenter checks skipped: {})".format(str(exc)[:200]))
             return None
+
+    def vcenter_auth_save(self, q, body) -> Dict[str, Any]:
+        """Admin only: save a vCenter credential to this machine's OS secret store
+        (DPAPI on Windows, the session keyring via secret-tool on Linux -- never a
+        custom cipher or a plain file), so the next discovery or live storage-policy
+        recheck does not need it typed in again. Confirms the credential actually
+        works before saving it. Falls back to the credential last remembered in
+        memory (the existing 'remember' checkbox) when the request omits one."""
+        from .. import secrets_store
+        from ..vcenter import VCenterClient, VCenterError
+        creds = self._vc_creds or {}
+        server = (body.get("server") or creds.get("server") or "").strip()
+        user = (body.get("user") or creds.get("user") or "").strip()
+        password = body.get("password") or creds.get("password") or ""
+        if not (server and user and password):
+            raise ApiError(400, "server, user and password are required")
+        client = VCenterClient(server, user, password,
+                               insecure=bool(body.get("insecure", creds.get("insecure"))))
+        try:
+            client.connect()
+        except VCenterError as exc:
+            raise ApiError(400, "not saved -- could not connect: {}".format(str(exc)[:200])) from None
+        finally:
+            client.close()
+        try:
+            secrets_store.save(server, user, password)
+        except secrets_store.SecretStoreError as exc:
+            raise ApiError(400, str(exc)) from None
+        with self.lock:
+            self.store.log_event("vCenter credential for {}@{} saved to this machine".format(user, server),
+                                 actor=self._actor())
+        return {"saved": True, "server": server, "user": user}
+
+    def vcenter_auth_forget(self, q, body) -> Dict[str, Any]:
+        """Admin only: remove whichever credential is saved for (server, user), or
+        for this workspace's own account (service.saved_credential_hint) when
+        neither is given."""
+        from .. import secrets_store
+        server = (body.get("server") or "").strip()
+        user = (body.get("user") or "").strip()
+        if not (server and user):
+            with self.lock:
+                hint = service.saved_credential_hint(self.store)
+            if hint:
+                server, user = hint
+        removed = secrets_store.forget(server, user) if server and user else False
+        if removed:
+            with self.lock:
+                self.store.log_event("saved vCenter credential for {}@{} removed".format(user, server),
+                                     actor=self._actor())
+        return {"removed": removed}
 
     # ================================================================ readiness
     def readiness_summary(self, q, body) -> Dict[str, Any]:
@@ -1873,6 +1982,8 @@ ROUTES: List[Tuple[str, "re.Pattern[str]", str]] = [
         ("GET", r"/api/cluster/namespaces", "cluster_namespaces"),
         ("GET", r"/api/cluster/subnets", "cluster_subnets"),
         ("GET", r"/api/vcenter/portgroups", "vcenter_portgroups"),
+        ("POST", r"/api/vcenter/auth/save", "vcenter_auth_save"),
+        ("POST", r"/api/vcenter/auth/forget", "vcenter_auth_forget"),
         ("GET", r"/api/readiness", "readiness_summary"),
         ("GET", r"/api/apps", "apps"),
         ("GET", r"/api/approvals", "approvals"),
@@ -1901,7 +2012,7 @@ ROUTES: List[Tuple[str, "re.Pattern[str]", str]] = [
 USER_ERRORS = (SelectionError, ValueError, VCenterError, sch.ScheduleError)
 # Who may call what: GETs need a viewer, other calls an operator, these an admin.
 ADMIN_HANDLERS = {"settings_put", "notify_test", "users_list", "users_add", "users_toggle", "users_password",
-                  "reset_preview", "reset_run"}
+                  "reset_preview", "reset_run", "vcenter_auth_save", "vcenter_auth_forget"}
 # The one call that needs no token: it is how a person gets one.
 PRE_AUTH = {"login"}
 FORBIDDEN_ERRORS = (access.AccessError,)

@@ -1558,10 +1558,16 @@ def cluster_namespaces(kube: Kubectl, vc_namespaces: Optional[Dict[str, Any]] = 
 
 
 # ------------------------------------------------------------ vCenter portgroups
-def record_discovery(store: st.Store, server: str, extras: Optional[Dict[str, Any]]) -> None:
+def record_discovery(store: st.Store, server: str, extras: Optional[Dict[str, Any]],
+                     phases: Optional[Dict[str, bool]] = None) -> None:
     """What a discovery pass learned besides the VMs: vCenter's network list and,
     where this login could ask, vCenter's own Workload Management namespace and
-    per-namespace NSX Subnet/SubnetSet lists."""
+    per-namespace NSX Subnet/SubnetSet lists.
+
+    `phases` (the with_* flags this pass actually used) stamps `vc_phase_read_at`,
+    a phase at a time, so a 'refresh' pass that skipped storage/tags does not make
+    the console or CLI say they were just re-read -- only the phases that ran this
+    time move their timestamp forward."""
     if extras and extras.get("networks") is not None:
         store.set_meta("vc_networks", {"server": server, "networks": extras["networks"]})
     if extras and extras.get("namespaces") is not None:
@@ -1570,6 +1576,13 @@ def record_discovery(store: st.Store, server: str, extras: Optional[Dict[str, An
         store.set_meta("vc_subnets", {"server": server, "subnets": extras["subnets"]})
     if extras and extras.get("storage_policies") is not None:
         store.set_meta("vc_storage_policies", dict(extras["storage_policies"], server=server))
+    if phases:
+        stamps = dict(store.get_meta("vc_phase_read_at") or {})
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        for phase, ran in phases.items():
+            if ran:
+                stamps[phase] = now
+        store.set_meta("vc_phase_read_at", stamps)
 
 
 def read_catalog(client: Any, store: st.Store, server: str, *, concurrency: int = 12, with_subnets: bool = True,
@@ -1882,6 +1895,57 @@ def reconcile_discovery(store: st.Store, client: Any, vms: Sequence[Any], server
             "warn", moref=r["moref"])
         out["removed"].append(entry)
     return out
+
+
+def saved_credential_hint(store: st.Store) -> Optional[Tuple[str, str]]:
+    """(server, user) to try secrets_store for, scoped to this workspace's own vCenter --
+    never a different one, because morefs are only unique within one vCenter (the same
+    reason `read_catalog` refuses a mismatched vCenter). The safety rule is "same
+    vCenter", not "same user": a workspace with no cache yet has nothing to protect, so
+    it is free to use whichever account was saved most recently machine-wide; one that
+    already has a cache prefers its own recorded user when a secret is saved for that
+    exact pair, but a differently-spelled saved account for the *same* vCenter
+    (`vcenter.normalize_server`) still counts -- otherwise `auth save` followed by a
+    bare `discover` would fail in every pre-existing workspace that recorded `vcenter`
+    before this feature existed (no `vcenter_user` of its own yet)."""
+    from . import secrets_store
+    from .vcenter import normalize_server
+    server = store.get_meta("vcenter")
+    if not server:
+        return secrets_store.last_account()
+    user = store.get_meta("vcenter_user")
+    if user and secrets_store.load(server, user):
+        return (server, user)
+    last = secrets_store.last_account()
+    if last and normalize_server(last[0]) == normalize_server(server):
+        return last
+    return (server, user) if user else None
+
+
+# Named bundles of phases a discovery pass skips, for a quick inventory refresh between
+# full discoveries. Only lists what a profile turns OFF; everything else defaults on.
+# "full" is explicit for clarity, not because it differs from the baseline.
+DISCOVERY_PROFILES: Dict[str, Dict[str, bool]] = {
+    "full": {},
+    "refresh": {"with_tags": False, "with_storage_compliance": False},
+}
+
+DISCOVERY_PHASES = ("with_tools", "with_placement", "with_tags",
+                    "with_namespaces", "with_subnets", "with_storage_compliance")
+
+
+def discovery_flags(profile: str, no_tools: bool = False, no_placement: bool = False,
+                    no_tags: bool = False, no_namespaces: bool = False, no_subnets: bool = False,
+                    no_storage_compliance: bool = False) -> Dict[str, bool]:
+    """A named profile's defaults, each further narrowed (never widened) by an explicit
+    --no-* flag -- so `--profile refresh --no-placement` skips placement too, but there is
+    no way to force a profile-skipped phase back on short of picking a different profile.
+    One place CLI and console both call, so they cannot disagree on what a profile means."""
+    base = DISCOVERY_PROFILES.get(profile) or DISCOVERY_PROFILES["full"]
+    explicit = {"with_tools": not no_tools, "with_placement": not no_placement, "with_tags": not no_tags,
+               "with_namespaces": not no_namespaces, "with_subnets": not no_subnets,
+               "with_storage_compliance": not no_storage_compliance}
+    return {phase: base.get(phase, True) and explicit[phase] for phase in DISCOVERY_PHASES}
 
 
 def discovery_report(summary: Dict[str, Any], rec: Dict[str, Any], limit: int = 20) -> List[str]:

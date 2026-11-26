@@ -124,6 +124,36 @@ Read `README.md` for usage and `LAB-GUIDE.md` for the lab runbook.
   changed since its facts were recorded; `precheck_max_age_hours` (0 = off) holds stale passes
   back at import. Deselecting never unqueues: plans name every VM and flag left-over entries
   (`service.run_members`). A golden image was imported on a three-day-old pass (2026-10-01).
+- **Discovery's phases can each be skipped** (`vcenter.discover`'s `with_*` flags; CLI
+  `--no-tools/--no-placement/--no-tags/--no-namespaces/--no-subnets/--no-storage-compliance`,
+  `--profile refresh` bundles tags + storage compliance off). `Store.upsert_discovered`
+  takes `fetched` ("tools"/"placement"/"tags"/"storage") so a skipped phase keeps its
+  last known value instead of being overwritten with the dataclass default
+  (`service.discovery_flags` is the one place that turns a profile + explicit flags
+  into the final set, used by both CLI and console). A VM discovered only on a
+  skipped-storage pass has no policy facts yet and is held back (`sp_unread`) until a
+  full discover; this is only safe because the live recheck at precheck/import
+  (`storage_policy_checker`) can run off a saved credential instead of the cache.
+  **Never let a skipped phase's blank default reach `vms.src_tools`/`src_folder`**:
+  `_provenance_from_discovery` only flags a *real* change (both old and new non-empty),
+  so a blank value is never mistaken for one -- the actual damage is that the blank
+  becomes the new drift baseline, silently losing the ability to detect a later real
+  Tools/folder change, and `src_folder` is also what `run --folder`/`select --folder`
+  filter on. Facts are replaced wholesale on every pass, not merged -- only
+  `storage_compliance`/`storage_policies` are explicitly copied back from the old
+  value when storage was skipped, so a future `_facts()` key that is sometimes left
+  out can never stick around after its condition clears.
+- **A saved vCenter credential is scoped to the workspace that saved it**
+  (`service.saved_credential_hint`): once a workspace has discovered before
+  (`store.get_meta("vcenter")`/`"vcenter_user"`), only its own account is ever tried --
+  never a different workspace's `secrets_store.last_account()` -- because morefs are
+  only unique within one vCenter and a mismatched live recheck would judge the wrong
+  VMs (same reason `read_catalog` refuses a mismatched vCenter). The OS-wide "last
+  saved" pointer is consulted only by a workspace with no cache of its own yet. Every
+  caller that resolves credentials automatically (the precheck/import live-recheck
+  gate, the console's discover/catalog jobs, `_vcenter_client`) re-checks the resolved
+  server against `store.get_meta("vcenter")` (`vcenter.normalize_server`) before using
+  it, and skips the live recheck rather than connect to the wrong vCenter.
 - **Compliant is not enough: the policy must be one the namespace offers** (lab, 2026-11-17).
   `eligible()` (both stages) also holds back a VM whose home or any disk has no policy or one
   outside its target namespace's `storage_specs` (`vcenter.storage_policy_problems`, snapshot in
@@ -131,8 +161,17 @@ Read `README.md` for usage and `LAB-GUIDE.md` for the lab runbook.
   an unpolicied disk from the policy map, so always compare against `disk_ids`. `NO_POLICY` blocks.
 - Verification never changes a VM's state (a committed import stays committed); it
   writes `verifications` rows and `vms.verify_*` only.
-- Secrets never hit disk: SMTP passwords via `password_env`, user tokens stored as
-  sha256, remembered vCenter credentials live in memory for the console's lifetime.
+- Secrets never hit disk **in our own form**: SMTP passwords via `password_env`, user
+  tokens stored as sha256, and a vCenter credential a discovery form "remembers" lives
+  in memory for the console's lifetime only. The one deliberate, opt-in exception is
+  `secrets_store.py` (`auth save`/`auth forget`, the console's admin-only "Save this
+  credential to this machine"): a password saved there goes through the OS's own
+  secret store -- Windows DPAPI (`CryptProtectData`, decryptable only by the same
+  Windows account) or the Linux session keyring via `secret-tool` -- never a custom
+  cipher and never a plain or obfuscated file. Anywhere neither exists, saving refuses
+  outright; there is no weaker fallback. A non-secret pointer (server + user, no
+  password) may sit in a plain file so a bare `discover` knows whose saved credential
+  to try (`secrets_store.last_account`/`remember_last`).
 - Notifications must never break a run: delivery runs in threads and failures are events.
 - **Rendering has two modes** (`body[data-fx]`): Full (glass, aurora, pointer effects) and
   Lite, which Auto picks without GPU acceleration. Anything that software compositing
@@ -165,6 +204,7 @@ Read `README.md` for usage and `LAB-GUIDE.md` for the lab runbook.
 | `vcfaimport/estimate.py` | batch-time median (measured or default) + parallel-limit simulation -> ETA |
 | `vcfaimport/schedule.py` | change windows: states, due / missed, deadline |
 | `vcfaimport/access.py` | users + roles (token hashes), approvals (request / decide / consume) |
+| `vcfaimport/secrets_store.py` | opt-in saved vCenter credentials: Windows DPAPI / Linux `secret-tool`, never a custom cipher; `auth save`/`auth forget` |
 | `vcfaimport/settings.py` | workspace settings overlay: `FIELDS` with ranges, `apply`, `update`, `describe` |
 | `vcfaimport/notify.py` | Teams / Slack / webhook / email channels, `EVENTS`, retrying delivery |
 | `vcfaimport/verify.py` | post-import checks: power, Tools, IP kept, ping, TCP ports |
