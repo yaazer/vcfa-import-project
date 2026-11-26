@@ -25,6 +25,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 
+# Never let this demo console read or write the real OS secret store / last-used
+# account (secrets_store.py) -- it would otherwise pre-fill Discover's form with
+# whoever's real credential is saved on this machine.
+if "VCFA_CONFIG_DIR" not in os.environ:
+    os.environ["VCFA_CONFIG_DIR"] = tempfile.mkdtemp(prefix="vcfa-config-")
+
 import fake_vcenter  # noqa: E402
 
 STEP = 0

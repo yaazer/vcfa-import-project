@@ -34,8 +34,9 @@ from . import legal
 from . import report
 from . import service
 from . import state as st
-from .vcenter import (VCenterClient, VCenterError, discover, resolve_credentials,
-                      storage_compliance_checker, storage_policy_checker)
+from .vcenter import (ENV_PASSWORD, ENV_SERVER, ENV_USER, VCenterClient, VCenterError, discover,
+                      normalize_server, resolve_credentials, storage_compliance_checker,
+                      storage_policy_checker)
 
 
 def log(msg: str = "") -> None:
@@ -239,7 +240,8 @@ def _filters_from(args) -> Filters:
 def cmd_catalog(args) -> int:
     """Re-read vCenter's namespaces, their subnets and the storage policies each offers; no VMs."""
     cfg, store, _kube, _engine = _open(args)
-    server, user, password = resolve_credentials(args.vcenter, args.user, args.password)
+    server, user, password = resolve_credentials(
+        args.vcenter, args.user, args.password, saved_account=service.saved_credential_hint(store))
     if args.insecure:
         log("warning: TLS verification disabled (--insecure)")
     client = VCenterClient(server, user, password, insecure=args.insecure, timeout=args.timeout, log=log)
@@ -256,9 +258,51 @@ def cmd_catalog(args) -> int:
     return 0
 
 
+def cmd_auth(args) -> int:
+    """Save or forget a vCenter credential in this machine's OS secret store (opt-in;
+    see secrets_store.py) so later `discover`/`run` commands don't need it supplied
+    again. Does not touch the local workspace -- no `_open`, no state.db."""
+    from . import secrets_store
+    if args.action == "forget":
+        server, user = args.vcenter, args.user
+        if not (server and user):
+            last = secrets_store.last_account()
+            if not last:
+                log("no saved vCenter credential to forget")
+                return 0
+            server, user = last
+        if secrets_store.forget(server, user):
+            log("removed the saved credential for {}@{}".format(user, server))
+            return 0
+        log("no saved credential for {}@{}".format(user, server))
+        return 0
+
+    server, user, password = resolve_credentials(args.vcenter, args.user, args.password)
+    if args.insecure:
+        log("warning: TLS verification disabled (--insecure)")
+    client = VCenterClient(server, user, password, insecure=args.insecure, timeout=args.timeout, log=log)
+    try:
+        client.connect()
+    except VCenterError as exc:
+        log("not saved -- could not connect: {}".format(exc))
+        return 2
+    finally:
+        client.close()
+    try:
+        secrets_store.save(server, user, password)
+    except secrets_store.SecretStoreError as exc:
+        log("not saved: {}".format(exc))
+        return 2
+    log("saved a credential for {}@{} to this machine's secret store".format(user, server))
+    log("future `discover`/`run` commands on this machine use it automatically "
+        "(flags, then {}/{}/{}, still take priority)".format(ENV_SERVER, ENV_USER, ENV_PASSWORD))
+    return 0
+
+
 def cmd_discover(args) -> int:
     cfg, store, _kube, _engine = _open(args)
-    server, user, password = resolve_credentials(args.vcenter, args.user, args.password)
+    server, user, password = resolve_credentials(
+        args.vcenter, args.user, args.password, saved_account=service.saved_credential_hint(store))
     if args.insecure:
         log("warning: TLS verification disabled (--insecure)")
 
@@ -270,24 +314,33 @@ def cmd_discover(args) -> int:
                            timeout=args.timeout, log=log)
     extras: Dict[str, Any] = {}
     power_state = "POWERED_ON" if args.powered_on else None
+    flags = service.discovery_flags(
+        args.profile, no_tools=args.no_tools, no_placement=args.no_placement,
+        no_tags=args.no_tags, no_namespaces=args.no_namespaces, no_subnets=args.no_subnets,
+        no_storage_compliance=args.no_storage_compliance)
+    if args.profile != "full":
+        skipped = [p[len("with_"):] for p in service.DISCOVERY_PHASES if not flags[p]]
+        log("profile '{}': skipping {}".format(args.profile, ", ".join(skipped) or "nothing"))
     try:
         client.connect()
         vms = discover(
             client,
             power_state=power_state,
-            with_tools=not args.no_tools,
-            with_placement=not args.no_placement,
-            with_tags=not args.no_tags,
-            with_namespaces=not args.no_namespaces,
-            with_subnets=not args.no_subnets,
-            with_storage_compliance=not args.no_storage_compliance,
+            with_tools=flags["with_tools"],
+            with_placement=flags["with_placement"],
+            with_tags=flags["with_tags"],
+            with_namespaces=flags["with_namespaces"],
+            with_subnets=flags["with_subnets"],
+            with_storage_compliance=flags["with_storage_compliance"],
             policy_namespaces=store.namespaces(),
             concurrency=args.concurrency,
             progress=progress,
             log=log,
             extras=extras,
         )
-        summary = store.upsert_discovered(vms)
+        summary = store.upsert_discovered(vms, fetched={
+            "tools": flags["with_tools"], "placement": flags["with_placement"],
+            "tags": flags["with_tags"], "storage": flags["with_storage_compliance"]})
         # before meta "vcenter" moves to this server: it tells which vCenter the cache came from
         rec = service.reconcile_discovery(store, client, vms, server, power_state=power_state,
                                           concurrency=args.concurrency,
@@ -295,8 +348,9 @@ def cmd_discover(args) -> int:
     finally:
         client.close()
 
-    service.record_discovery(store, server, extras)
+    service.record_discovery(store, server, extras, phases=flags)
     store.set_meta("vcenter", server)
+    store.set_meta("vcenter_user", user)
     store.set_meta("discovered_at", time.strftime("%Y-%m-%d %H:%M:%S"))
     counts = store.discovered_counts()
     log("")
@@ -309,11 +363,15 @@ def cmd_discover(args) -> int:
     no_nics = sum(1 for v in vms if not v.nics)
     if no_nics:
         log("  {} VM(s) have no network adapters".format(no_nics))
-    if not args.no_tools:
+    stamps = store.get_meta("vc_phase_read_at") or {}
+    if flags["with_tools"]:
         stale = sum(1 for v in vms if "running" not in (v.tools_status or "").lower())
         if stale:
             log("  {} VM(s) are not running VM Tools (likely precheck failures)".format(stale))
-    if not args.no_storage_compliance:
+    else:
+        log("  VM Tools not checked this pass -- each VM keeps its last known status"
+            + (" (last read {})".format(stamps["with_tools"]) if stamps.get("with_tools") else ""))
+    if flags["with_storage_compliance"]:
         from .vcenter import storage_compliance_ok
         noncompliant = sum(1 for v in vms if not storage_compliance_ok(v.facts.get("storage_compliance")))
         if noncompliant:
@@ -322,7 +380,12 @@ def cmd_discover(args) -> int:
                 .format(noncompliant))
         for line in service.storage_policy_report(store):
             log(line)
-    if not args.no_namespaces:
+    else:
+        log("  storage-policy compliance not read this pass -- VMs keep their last known verdict"
+            + (" (last read {})".format(stamps["with_storage_compliance"])
+               if stamps.get("with_storage_compliance") else "")
+            + "; a VM discovered only now has none and is held back until a full discover")
+    if flags["with_namespaces"]:
         ns = extras.get("namespaces")
         if ns is not None:
             pass     # said above, by name, as it was read (vcenter.read_namespace_catalog)
@@ -335,7 +398,7 @@ def cmd_discover(args) -> int:
             else:
                 log("  vCenter could not be asked for its namespace list (older vCenter, or no System.Read "
                     "privilege); namespace suggestions fall back to the Supervisor and your kubeconfig")
-        if not args.no_subnets:
+        if flags["with_subnets"]:
             sn = extras.get("subnets")
             if sn is not None:
                 pass     # said above, per namespace
@@ -765,13 +828,23 @@ def _execute(args, stage: str) -> int:
             asked = bool(getattr(args, "vcenter", None) or getattr(args, "user", None))
             server, user, password = resolve_credentials(
                 getattr(args, "vcenter", None), getattr(args, "user", None),
-                getattr(args, "password", None), prompt=asked)
-            vc_client = VCenterClient(server, user, password,
-                                      insecure=getattr(args, "insecure", False), log=log)
-            vc_client.connect()
-            engine.storage_compliance_check = storage_compliance_checker(vc_client)
-            engine.storage_policy_check = storage_policy_checker(vc_client)
-            log("  vCenter connected for a live storage-policy recheck at each wave's submission")
+                getattr(args, "password", None), prompt=asked,
+                saved_account=service.saved_credential_hint(store))
+            cached_vcenter = store.get_meta("vcenter")
+            if cached_vcenter and normalize_server(server) != normalize_server(cached_vcenter):
+                # Never run a live recheck against a vCenter other than the one this
+                # cache's VMs came from -- morefs are only unique within one vCenter,
+                # so a mismatched client would judge the wrong VMs (service.read_catalog
+                # refuses the same mismatch for namespaces/subnets/policies).
+                log("  (no live storage-policy recheck this run: {} is not the vCenter this cache "
+                    "came from ({}); using each VM's last discover instead)".format(server, cached_vcenter))
+            else:
+                vc_client = VCenterClient(server, user, password,
+                                          insecure=getattr(args, "insecure", False), log=log)
+                vc_client.connect()
+                engine.storage_compliance_check = storage_compliance_checker(vc_client)
+                engine.storage_policy_check = storage_policy_checker(vc_client)
+                log("  vCenter connected for a live storage-policy recheck at each wave's submission")
         except VCenterError as exc:
             vc_client = None
             log("  (no live storage-policy recheck this run: {}; using each VM's last discover "
@@ -1710,6 +1783,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--powered-on", action="store_true", help="only powered-on VMs")
     sp.add_argument("--concurrency", type=int, default=12)
     sp.add_argument("--timeout", type=int, default=60)
+    sp.add_argument("--profile", choices=sorted(service.DISCOVERY_PROFILES), default="full",
+                    help="'refresh' skips storage-policy compliance and tags for a faster "
+                         "incremental re-sync; 'full' (default) reads everything. An explicit "
+                         "--no-* flag below skips its phase too, on top of the profile")
     sp.add_argument("--no-tools", action="store_true",
                     help="skip the VM Tools check (one fewer call per VM)")
     sp.add_argument("--no-placement", action="store_true",
@@ -1724,6 +1801,15 @@ def build_parser() -> argparse.ArgumentParser:
                          "(storage_compliance_enforce then fails closed on all of them)")
     sp.add_argument("--allow-mass-removal", action="store_true",
                     help="remove VMs gone from vCenter even when that is more than half the inventory")
+
+    sp = add("auth", cmd_auth,
+             "save or forget a vCenter credential in this machine's OS secret store")
+    sp.add_argument("action", choices=["save", "forget"])
+    sp.add_argument("--vcenter", help="vCenter host (or set VCFA_VC_SERVER)")
+    sp.add_argument("--user", help="vCenter user (or set VCFA_VC_USER)")
+    sp.add_argument("--password", help="prefer VCFA_VC_PASSWORD or the interactive prompt (save only)")
+    sp.add_argument("--insecure", action="store_true", help="skip TLS verification (save only)")
+    sp.add_argument("--timeout", type=int, default=60)
 
     sp = add("catalog", cmd_catalog,
              "re-read vCenter's namespaces, subnets and per-namespace storage policies (no VMs)")
