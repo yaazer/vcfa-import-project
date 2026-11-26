@@ -1358,9 +1358,10 @@ def _e2e_env(tmp, scenario, settle="2"):
     return env
 
 
-def _seed_cluster(tmp, namespaces, subnets):
+def _seed_cluster(tmp, namespaces, subnets, subnet_shared=None):
     Path(tmp, "cluster.json").write_text(json.dumps({
         "namespaces": namespaces, "subnets": subnets,
+        "subnet_shared": subnet_shared or {},
         "batches": {}, "polls": {}, "applies": 0,
     }), encoding="utf-8")
 
@@ -1532,6 +1533,9 @@ def t_e2e_preflight_vpc_subnet():
     """The lab case: subnet lives in the VPC namespace, batch references it by name."""
     with tempfile.TemporaryDirectory() as tmp:
         env = _e2e_env(tmp, "happy")
+        # Not confirmed shared either way (whether the real subnet carries status.shared
+        # is unknown -- the homelab that produced this case has not been re-checked): read
+        # as not-confirmed-shared, so this stays a warning rather than a block.
         _seed_cluster(tmp, ["migration-testing-ns-kcvm5", "testing-vpc-k826r"],
                       ["testing-vpc-k826r/migration-testing"])
         cfg = _write_config(tmp)
@@ -1543,6 +1547,31 @@ def t_e2e_preflight_vpc_subnet():
         assert "[ok] target subnets exist" in out, out
         assert "VPC-scoped" in out and "testing-vpc-k826r" in out, out
         assert "preflight passed" in out, out
+
+
+@test("e2e: a shared subnet not attached to its namespace blocks preflight, not a silent pass")
+def t_e2e_preflight_shared_subnet_not_attached():
+    """A distinct namespace pair from the 2026-09 VPC-namespace case below, so this does
+    not imply anything about whether that older subnet is itself shared (unconfirmed).
+    Here the subnet found elsewhere is positively marked status.shared: true: a shared
+    subnet is attached per consuming namespace, so finding it only elsewhere means it has
+    not been attached to this one (lab, 2026-11-26: 8cs-workstations-3sfq7 sat on the same
+    VPC as a shared subnet stored under 8cs-servers-yg83h but still could not use it until
+    a second object of the same name was created in 8cs-workstations-3sfq7 itself -- this
+    must not pass preflight quietly)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        env = _e2e_env(tmp, "happy")
+        _seed_cluster(tmp, ["8cs-workstations-3sfq7", "8cs-servers-yg83h"],
+                      ["8cs-servers-yg83h/c4isrtdc-1245-csni-dev-ngdc-application"],
+                      subnet_shared={"8cs-servers-yg83h/c4isrtdc-1245-csni-dev-ngdc-application": True})
+        cfg = _write_config(tmp)
+        write_csv(str(Path(tmp, "inv.csv")),
+                  [["ubuntu-2", "vm-3064", "8cs-workstations-3sfq7", "c4isrtdc-1245-csni-dev-ngdc-application"]],
+                  ["vm_name", "moref", "namespace", "subnet"])
+        _run_cli(["-c", cfg, "load", "-i", str(Path(tmp, "inv.csv"))], env, tmp)
+        out = _run_cli(["-c", cfg, "preflight"], env, tmp, expect=2).stdout
+        assert "not attached" in out, out
+        assert "8cs-workstations-3sfq7/c4isrtdc-1245-csni-dev-ngdc-application" in out, out
 
 
 @test("e2e: preflight reports the Mobility Operator pod")
@@ -6863,6 +6892,56 @@ def t_rediscovery_renamed_moved():
         store.close()
 
 
+@test("a refresh pass that skips tools/placement/tags/storage never clobbers what the last full discover knew")
+def t_rediscovery_skip_phases_preserves_facts():
+    from vcfaimport import state as vst
+    from vcfaimport.vcenter import DiscoveredVm as D
+    with tempfile.TemporaryDirectory() as tmp:
+        store = _store(tmp)
+        _record(store, "vm-1", "web-01")
+        store.upsert_discovered([D(moref="vm-1", name="web-01", folder="Prod/Web", datacenter="DC1",
+                                   cluster="Cluster-A", tools_status="RUNNING (VMware Tools is running)",
+                                   ip="10.0.0.5",
+                                   facts={"storage_compliance": "COMPLIANT",
+                                          "storage_policies": {"home": "pol-1"}})])
+        store.set_vm_state("vm-1", vst.S_PRECHECK_PASSED, stage="precheck")
+
+        # A refresh pass: vcenter.discover() with tools/placement/tags/storage all off
+        # leaves DiscoveredVm at its dataclass defaults for everything those phases own.
+        summary = store.upsert_discovered(
+            [D(moref="vm-1", name="web-01")],
+            fetched={"tools": False, "placement": False, "tags": False})
+
+        eq(store.get_vm("vm-1")["state"], vst.S_PRECHECK_PASSED,
+           "a skipped phase must not look like a real change and clear the precheck")
+        eq(summary["precheck_cleared"], 0)
+        row = store.query_discovered(morefs=["vm-1"])[0]
+        eq(row["folder"], "Prod/Web", "placement skipped: old folder kept")
+        eq(row["datacenter"], "DC1")
+        eq(row["cluster"], "Cluster-A")
+        eq(row["tools_status"], "RUNNING (VMware Tools is running)", "tools skipped: old status kept")
+        eq(row["ip"], "10.0.0.5", "tools skipped: old IP kept")
+        facts = json.loads(row["facts_json"])
+        eq(facts.get("storage_compliance"), "COMPLIANT", "storage skipped: old compliance verdict kept")
+        eq(facts.get("storage_policies"), {"home": "pol-1"}, "storage skipped: old policy facts kept")
+        store.close()
+
+
+@test("a VM discovered only on a skipped-storage pass has no policy facts and is held back")
+def t_rediscovery_skip_storage_new_vm_held_back():
+    from vcfaimport.vcenter import DiscoveredVm as D, storage_policy_findings
+    with tempfile.TemporaryDirectory() as tmp:
+        store = _store(tmp)
+        store.upsert_discovered([D(moref="vm-9", name="brand-new")],
+                                fetched={"tools": False, "placement": False, "tags": False})
+        row = store.query_discovered(morefs=["vm-9"])[0]
+        facts = json.loads(row["facts_json"])
+        assert "storage_compliance" not in facts, "a new VM has no storage facts until a full discover"
+        findings = storage_policy_findings(facts.get("storage_policies"), [], "ns-a", {}, {})
+        assert any(f["code"] == "never_read" for f in findings), findings
+        store.close()
+
+
 @test("e2e: re-discovery removes VMs deleted from vCenter and reports renames and moves")
 def t_e2e_rediscover_changes():
     sys.path.insert(0, str(ROOT / "tools"))
@@ -7754,6 +7833,7 @@ UNIT = [
     t_store_clear_campaign,
     t_activity_now, t_activity_timeline, t_web_activity,
     t_rediscovery_removed, t_rediscovery_guards, t_rediscovery_renamed_moved,
+    t_rediscovery_skip_phases_preserves_facts, t_rediscovery_skip_storage_new_vm_held_back,
     t_app_icon, t_status_child_blocking_condition, t_discovery_drift, t_precheck_max_age,
     t_run_members_left_over, t_place_new_vms, t_web_stage_next_wave, t_cli_stage_wave, t_wave_info, t_web_wave_info, t_cli_waves, t_status_child_vm_deleted,
     t_vcenter_portgroups,
@@ -7811,7 +7891,8 @@ E2E = [
     t_e2e_web_governance, t_e2e_cli_governance,
     t_fake_operator_name_collision,
     t_e2e_happy, t_e2e_precheck_gate, t_e2e_preflight_missing, t_e2e_flaky,
-    t_e2e_init_maps, t_e2e_preflight_subnet_hint, t_e2e_preflight_vpc_subnet, t_e2e_preflight_operator_pod,
+    t_e2e_init_maps, t_e2e_preflight_subnet_hint, t_e2e_preflight_vpc_subnet,
+    t_e2e_preflight_shared_subnet_not_attached, t_e2e_preflight_operator_pod,
     t_e2e_running_message, t_e2e_vanished_batch, t_e2e_abandon, t_e2e_abandon_refuses_live_import,
     t_e2e_circuit_breaker, t_e2e_commit_gate, t_e2e_commit_already_done, t_e2e_dry_run, t_e2e_resume,
     t_e2e_report, t_e2e_server_dry_run,

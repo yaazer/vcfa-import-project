@@ -241,6 +241,7 @@ class Engine:
 
             missing_subnets: List[str] = []
             vpc_scoped: List[str] = []
+            not_attached: List[str] = []
             for entry in self.store.subnets():
                 resource = entry["kind"].lower()
                 if entry["api_group"]:
@@ -254,19 +255,42 @@ class Engine:
                 # VPC-mode namespaces reference subnets that live in the VPC's own
                 # namespace; the batch names them without a namespace and the
                 # operator resolves them. Seen in the lab: subnet in
-                # testing-vpc-k826r, referenced from migration-testing-ns-kcvm5.
+                # testing-vpc-k826r, referenced from migration-testing-ns-kcvm5 --
+                # not confirmed shared either way, so that pattern still only warns.
+                # A subnet positively marked `status.shared: true` is attached per
+                # consuming namespace, one object per namespace (lab, 2026-11-26:
+                # 8cs-workstations-3sfq7 sat on the right VPC but still could not use
+                # a shared subnet stored under 8cs-servers-yg83h until a second object
+                # of the same name was created in 8cs-workstations-3sfq7 itself) --
+                # found only elsewhere and confirmed shared, that is a real problem,
+                # not the VPC-mode pattern above.
                 elsewhere = self._find_subnet_elsewhere(resource, entry["subnet"])
-                if elsewhere:
-                    vpc_scoped.append("{}/{} -> found in namespace {}".format(
-                        entry["namespace"], entry["subnet"], elsewhere))
+                if elsewhere is None:
+                    missing_subnets.append("{}/{}".format(entry["namespace"], entry["subnet"]))
                     continue
-                missing_subnets.append("{}/{}".format(entry["namespace"], entry["subnet"]))
-            detail = "ok" if not missing_subnets else "{} missing".format(len(missing_subnets))
-            if vpc_scoped and not missing_subnets:
-                detail = "ok ({} VPC-scoped)".format(len(vpc_scoped))
-            checks.append(("target subnets exist", not missing_subnets, detail))
+                owning_ns, shared = elsewhere
+                if shared is True:
+                    not_attached.append("{}/{} -> attached in namespace {}, not in {}".format(
+                        entry["namespace"], entry["subnet"], owning_ns, entry["namespace"]))
+                else:
+                    vpc_scoped.append("{}/{} -> found in namespace {}".format(
+                        entry["namespace"], entry["subnet"], owning_ns))
+            problem_count = len(missing_subnets) + len(not_attached)
+            if not problem_count:
+                detail = "ok ({} VPC-scoped)".format(len(vpc_scoped)) if vpc_scoped else "ok"
+            else:
+                detail = "{} missing".format(len(missing_subnets))
+                if not_attached:
+                    detail += ", {} not attached to their namespace".format(len(not_attached))
+            checks.append(("target subnets exist", not problem_count, detail))
             for line in vpc_scoped:
                 warnings.append("subnet is VPC-scoped, not in the tenant namespace: " + line)
+            if not_attached:
+                problems.append(
+                    "shared subnet(s) not attached to their target namespace: "
+                    + "; ".join(sorted(not_attached)[:20])
+                    + "  (attach the shared subnet to the target namespace in VCF Automation)"
+                )
             if missing_subnets:
                 problems.append(
                     "subnet(s) not found: " + ", ".join(sorted(missing_subnets)[:20])
@@ -331,7 +355,24 @@ class Engine:
                            for h in hits[:3])
         return (not bad, detail)
 
-    def _find_subnet_elsewhere(self, resource: str, name: str) -> Optional[str]:
+    def _find_subnet_elsewhere(self, resource: str, name: str) -> Optional[Tuple[str, bool]]:
+        """(namespace, shared) for a subnet-like object found anywhere else, or None
+        when the listing failed or it is nowhere to be found. `shared` is True only on
+        a confirmed `status.shared: true` on that listed item; False both when it is
+        explicitly false and when the field is absent (an older or differently-versioned
+        CRD may not carry it at all) -- the caller must not read False as a confirmed
+        "not shared", only as "not confirmed shared".
+
+        Confirmed on a real cluster (lab, 2026-11-26): `shared: true` is under `status`,
+        not `spec` (`kubectl get subnet ... -n 8cs-servers-yg83h -o yaml` showed it between
+        `networkAddresses` and `vlanExtension`, both in `status`). A subnet confirmed
+        shared is attached per consuming namespace -- 8cs-workstations-3sfq7 sat on the
+        same VPC as a shared subnet stored under 8cs-servers-yg83h but still could not use
+        it until a second object of the same name was created in 8cs-workstations-3sfq7
+        itself -- so finding a confirmed-shared one only elsewhere is a real gap. Whether
+        the 2026-09 VPC-namespace lab case (one subnet object in testing-vpc-k826r that
+        every namespace on its VPC references without a namespace) is itself shared is
+        not known; it is read as False here too, so it keeps warning, not blocking."""
         try:
             listing = self.kube.get_json(resource, all_namespaces=True, check=False) or {}
         except KubectlError:
@@ -339,7 +380,8 @@ class Engine:
         for item in listing.get("items", []):
             meta = item.get("metadata") or {}
             if meta.get("name") == name:
-                return meta.get("namespace")
+                status = item.get("status") or {}
+                return meta.get("namespace"), bool(status.get("shared"))
         return None
 
     # Every resource kind that can stand in for a subnet in a Supervisor
