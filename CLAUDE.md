@@ -218,6 +218,14 @@ Read `README.md` for usage and `LAB-GUIDE.md` for the lab runbook.
 | `tools/build.py` | builds `dist/vcfa-import.pyz` (+ `.exe` on Windows with PyInstaller, icon from `make_icons`) |
 | `tools/make_icons.py` | the app icon: one 64-unit geometry -> `static/appicon.svg`, `favicon.svg`, the exe's `.ico` |
 
+## Build
+
+```
+python tools/build.py                 # dist/vcfa-import.pyz + native binary + installer (needs pyinstaller)
+python tools/build.py --no-exe        # just the .pyz, stdlib only
+python tools/build.py --no-installer  # skip the platform installer package
+```
+
 ## Testing
 
 ```
@@ -232,6 +240,8 @@ in-process on a free port for API tests; `--only=<text>` runs matching tests.
 UI changes: run `python tools/ui_stress.py` (headless Chrome/Edge; drives the real
 UI against the fakes) and add a scenario for new interactions. Add a test for any operator behaviour
 learned from a real cluster — the fakes should model what was observed.
+CI (`.github/workflows/build-linux.yml`) builds on Ubuntu 22.04 / Python 3.12, then runs
+`--unit-only`; there is no lint or type-check step anywhere in the project — don't assume one.
 
 ## Operator facts observed on a real Supervisor (2026-09-18, VCF 9.1)
 
