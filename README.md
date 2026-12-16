@@ -68,8 +68,8 @@ execute, then follow progress and triage failures. It is the same engine,
 state database and ledger as the CLI. The two can be used interchangeably on
 one workspace, and a batch started from either shows up in both.
 
-**Layout.** The sidebar leads with the five stages as a vertical stepper,
-Discover → Select VMs → Map & Stage → Waves → Execute:
+**Layout.** The sidebar leads with the six stages as a vertical stepper,
+Discover → Select VMs → Map & Stage → Waves → Execute → Validate:
 - A tick marks each stage that is done.
 - A line under each stage says where it stands, such as *75 selected* or
   *48 of 75 committed*.
@@ -863,6 +863,103 @@ The `vcfa-import/run` label is how the tool finds its own batches when polling �
 it never touches batches it did not create.
 
 ---
+
+## Moving VMs from another vCenter
+
+> **Not yet run against a real vCenter.** Everything below was built and tested against simulated
+> vCenters. Try it on a throwaway VM first; CLAUDE.md lists what still has to be confirmed in a lab.
+
+In the console the legacy vCenter is simply a second source, worked through the same stages:
+
+| Stage | Legacy vCenter |
+|---|---|
+| **Discover** | *Legacy vCenter* section: connect it, pin the VCF vCenter's certificate, read its VMs |
+| **Select VMs** | switch to *Legacy vCenter* and tick VMs (or whole folders) to move |
+| **Map & Stage** | *Legacy folders → landing spot* (cluster, pool, host, VCF folder, datastore, policy) and *Legacy portgroups → VCF portgroups*; Stage gives each VM its landing spot, namespace (folder map on the landing folder) and wave |
+| **Waves** | each wave shows the VMs it still has to move; *Change wave* moves them |
+| **Execute** | *Move from the legacy vCenter*, per wave, before precheck: check, dry run, move. Moved VMs that pass their checks join the import queue in their wave, pending precheck |
+| **Validate** | the checks after the move, and post-import verification |
+
+Every read and move runs as a job in the Activity pane; passwords typed on Discover stay in the console's
+memory only. The CLI does the same through the same engine, on the same workspace (`stage` stages the
+selected legacy VMs too):
+
+```bash
+export VCFA_VC_SERVER=vcf-vc.example.local VCFA_VC_USER=administrator@vsphere.local     # the VCF vCenter
+export VCFA_XVC_SOURCE=old-vc.example.local VCFA_XVC_SOURCE_USER=administrator@legacy.local
+# passwords: VCFA_VC_PASSWORD / VCFA_XVC_SOURCE_PASSWORD, `auth save`, or the prompt
+
+vcfa-import -c cfg.toml migrate connect                       # prints the VCF vCenter's thumbprint
+vcfa-import -c cfg.toml migrate connect --accept-thumbprint AB:CD:...   # after you compared it
+vcfa-import -c cfg.toml migrate targets                       # clusters, pools, folders, datastores, portgroups, policies
+vcfa-import -c cfg.toml migrate inventory                     # read the legacy VMs
+vcfa-import -c cfg.toml migrate select --folder Legacy-Apps    # which of them move
+# xvc-landing-map.csv next to the config: source_folder,namespace,cluster,pool,host,vm_folder,datastore,policy,mode
+vcfa-import -c cfg.toml stage --folder-map folder-map.csv      # landing spot, namespace and wave (and the VCF VMs)
+vcfa-import -c cfg.toml migrate check --wave 1                 # every precheck, incl. vCenter's own; moves nothing
+vcfa-import -c cfg.toml migrate run --wave 1 --yes             # move, verify, and put them in the import queue
+vcfa-import -c cfg.toml migrate status                         # new VCF morefs, and how far each got in the import
+vcfa-import -c cfg.toml precheck -y --wave 1                   # then the ordinary pipeline
+```
+
+**Where a VM lands** comes from the landing map, per legacy folder (most specific folder wins, `/` covers
+everything). It starts with the **destination namespace** -- the VCF Automation namespace the VM will be
+imported into, chosen before the move because the storage policy it lands on must be one that namespace
+offers -- then cluster, resource pool (default `Resources`), optional host (needed when the cluster's DRS
+is off), VCF VM folder, one datastore and one storage policy for the VM home and every disk. A VM with no
+destination namespace is never moved. Names are
+checked against what `migrate targets` read; an unknown or ambiguous name is refused. `migrate place`
+overrides it for single VMs.
+
+**Move or clone**, per landing spot (the landing map's `mode` column, or `migrate place --mode`). **Clone is the
+default**: an empty `mode` means clone, and so does a new landing spot in the console.
+*Move* takes the VM itself across -- live if it is running -- and nothing is left behind. *Clone* keeps the
+original as a fallback: its guest is shut down cleanly (VM Tools; the tool never forces a power-off and holds
+the VM when Tools is not running), it is copied to the VCF vCenter with the same MAC addresses, the copy is
+powered on if the original was running, and the original stays powered off on the legacy vCenter with a note
+saying where its clone went. Downtime lasts the whole copy, and the disks take space twice until you retire
+the original; Validate lists the originals kept.
+
+**Across distributed-switch versions.** A live vMotion of a running VM between VDS versions (VDS 8.0 to
+9.0 in the lab) is where moves failed, so a powered-on VM set to *Move* whose legacy switch version differs
+from its VCF switch's is flagged at Stage and when moves are checked (`mig_vds_live`, a warning: Clone it, or
+power it off first). A VCF switch older than the legacy one holds the VM (`mig_vds_downgrade`): vMotion only
+goes to the same or a newer VDS. A clone or a powered-off move hands no running port over and is not flagged. If a copy fails, the original is powered back on and any
+partial clone is named for you to remove.
+
+**Networks** move through `xvc-portgroup-map.csv` next to the config (`source_portgroup,target_portgroup
+[,target_switch]`, globs allowed). Every adapter must map to a VCF distributed portgroup. The target
+portgroup should also be in the network map (`portgroup-map.csv`), or staging will not know its subnet.
+
+**Storage is checked before and after.** Before: the policy must be one the destination folder's
+namespace offers (from the folder map -- no namespace means no move), the datastore must be mounted on
+the destination hosts, have room for the disks plus `xvc_ds_headroom_pct`, and be compatible with the
+policy. After: the landed VM's datastores, adapters, identity, power state, policies and live compliance
+are read back. A VM that fails these is `mig_post_failed`; one whose compliance has not settled yet stays
+`mig_landed` until `migrate verify`.
+
+**What holds a VM back** (it never moves while held): no placement, unmapped portgroups, encryption or a
+vTPM, Fault Tolerance, passthrough or host USB devices, connected CD/floppy media, RDMs, shared disks,
+templates, VMs managed by another solution, a name already in the destination folder, the VM already on
+the VCF vCenter, a task running on it, or vCenter's own relocate check failing (CPU/EVC, vMotion network,
+permissions). Snapshots, powered-off VMs (a cold move) and VM Tools not running are warnings.
+
+**When something goes wrong.** A move that fails leaves the VM on the legacy vCenter (`mig_failed`);
+`migrate retry --id N` queues it again. The tool never trusts a task's error alone: it looks for the VM on
+both vCenters. A VM it cannot place with certainty stays `mig_migrating` until `migrate reconcile`, which
+also settles moves after a crash or a closed terminal. Ctrl-C once stops new moves and follows the running
+ones to the end; a move is never cancelled automatically.
+
+**How many at once.** `xvc_parallel` moves or clones run together (1-8, default 4), never more than
+`xvc_max_per_source_host` reading from one legacy ESXi host or `xvc_max_per_datastore` writing to one VCF
+datastore (default 2 each); a VM whose host or datastore is busy waits for the next free slot. All three are
+on the console's Settings page (*Legacy vCenter*). Every move records its copy time, GB/min and -- for a clone
+of a running VM -- its downtime; Execute shows the medians and estimates the wave still to move from them.
+Copies that share a link slow each other: start low and raise it while the per-copy rate holds.
+
+Settings (`[xvc]` in the config): `xvc_parallel`, `xvc_max_per_source_host`, `xvc_max_per_datastore`, `xvc_poll_interval_seconds`,
+`xvc_task_timeout_minutes` (reported only), `xvc_ds_headroom_pct`, `xvc_compliance_retries`,
+`xvc_compliance_retry_seconds`.
 
 ## Commands
 

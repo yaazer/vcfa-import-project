@@ -58,6 +58,10 @@ function mount(el, content) {
 
 // ----------------------------------------------------------------- icons
 const ICONS = {
+  // the two sources on Select: VMs already on the VCF vCenter, and VMs a legacy vCenter moves over first
+  // (parts carry classes so the Select tiles can animate them: server lights blink, the VM crosses between hosts)
+  vcenter: '<rect class="srv" x="4" y="3" width="16" height="6" rx="1.5"/><rect class="srv" x="4" y="11" width="16" height="6" rx="1.5"/><circle class="led a" cx="8" cy="6" r="1" fill="currentColor" stroke="none"/><circle class="led b" cx="8" cy="14" r="1" fill="currentColor" stroke="none"/><path d="M15 6h2M15 14h2M12 21h8M4 21h4M12 17v4"/>',
+  vmotion: '<rect class="h1" x="2.5" y="6" width="7" height="10" rx="1.5"/><rect class="h2" x="14.5" y="6" width="7" height="10" rx="1.5"/><g class="mv"><path d="M9.5 11h5M12.5 8.5l2.5 2.5-2.5 2.5"/></g>',
   overview: '<rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/>',
   edit: '<path d="M4 20h4L19 9a2.1 2.1 0 00-3-3L5 17z"/><path d="M14 7l3 3"/>',
   discover: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><path d="M12 12l6-6"/>',
@@ -337,7 +341,8 @@ function termsPaint() {
     <div class="tg-head"><span class="gate-mark">${appIcon()}</span>
       <div class="grow"><h2 id="tg-title">Before you use vcfa-import</h2>
         <p class="muted">Everyone who uses this tool must read and accept its terms of use first. Nothing else in the console works until you do.</p></div>
-      <span class="tg-ver mono tiny" title="SHA-256 of the terms you are accepting">version ${d.version} · ${d.sha256.slice(0, 12)}</span></div>
+      <span class="tg-ver mono tiny">${d.tool_version ? html`<span title="The version of the tool">vcfa-import ${d.tool_version}</span><br>` : ''}<span
+        title="The terms carry their own version, apart from the tool's; the fingerprint is the SHA-256 of the exact text you accept">terms v${d.version} · ${d.sha256.slice(0, 12)}</span></span></div>
     <div class="tg-short"><b>In short</b><ul>${d.summary.map((s) => html`<li>${s}</li>`)}</ul></div>
     <div class="tabs tg-tabs" role="tablist">${tabs.map(([k, l]) => html`<button role="tab" class="${TG.tab === k ? 'on' : ''}" aria-selected="${TG.tab === k}" data-tg-tab="${k}">${l}</button>`)}</div>
     <div class="tg-scroll doc" id="tg-scroll" tabindex="0" aria-label="Full text">${termsBody()}</div>
@@ -865,7 +870,7 @@ function batchDrawer(ns, name) {
 }
 
 // ---------------------------------------------------------------- shell
-// The sidebar: the five stages as a vertical stepper, then two collapsible groups
+// The sidebar: the six stages as a vertical stepper, then two collapsible groups
 // for everything else. A group opens by itself when you land on one of its pages.
 const NAV = [
   { group: 'flow', label: 'Migration' },
@@ -874,6 +879,7 @@ const NAV = [
   { id: 'stage', label: 'Map & Stage', icon: 'stage', step: 3 },
   { id: 'waves', label: 'Waves', icon: 'waves', step: 4 },
   { id: 'execute', label: 'Execute', icon: 'execute', step: 5 },
+  { id: 'validate', label: 'Validate', icon: 'check', step: 6 },
   { group: 'monitor', label: 'Monitor' },
   { id: 'overview', label: 'Overview', icon: 'overview' },
   { id: 'queue', label: 'Import queue', icon: 'queue' },
@@ -891,6 +897,7 @@ function navBadgeData(id, p) {
   if (!p) return null;
   switch (id) {
     case 'queue': return p.total ? [n(p.total), ''] : null;
+    case 'validate': { const m = p.migrations || {}; return m.failed ? [n(m.failed), 'bad'] : null; }
     case 'execute': return p.in_flight ? [n(p.in_flight), 'busy'] : (p.awaiting_commit ? [n(p.awaiting_commit), 'warn'] : null);
     case 'batches': return p.live_batches ? [n(p.live_batches), 'busy'] : null;
     case 'triage': return p.failed ? [n(p.failed), 'bad'] : null;
@@ -906,19 +913,24 @@ function navBadge(id, p) {
 function stepDone(id, p) {
   if (!p) return false;
   const c = p.counts || {};
-  return { discover: p.discovered.total > 0, select: p.discovered.selected > 0, stage: p.total > 0,
-    waves: p.total > 0 && (c.pending || 0) < p.total, execute: p.total > 0 && (c.committed || 0) === p.total }[id] || false;
+  const m = p.migrations || {};
+  return { discover: p.discovered.total > 0 || m.inventory > 0, select: p.discovered.selected > 0 || m.selected > 0 || m.total > 0, stage: p.total > 0 || m.total > 0,
+    waves: p.total > 0 && (c.pending || 0) < p.total, execute: p.total > 0 && (c.committed || 0) === p.total,
+    validate: p.total > 0 && (c.committed || 0) === p.total && !m.failed }[id] || false;
 }
 // One line under each stage in the stepper: where that stage stands.
 function stepStatus(id, p) {
   if (!p) return '';
   const c = p.counts || {}, d = p.discovered;
   switch (id) {
-    case 'discover': return d.total ? plural(d.total, 'VM') + ' found' : 'Read the vCenter inventory';
-    case 'select': return d.selected ? n(d.selected) + ' selected' : 'Choose what to import';
+    case 'discover': { const m = p.migrations || {}, all = (d.total || 0) + (m.inventory || 0);
+      return all ? plural(all, 'VM') + ' found' + (m.inventory ? ' · ' + n(m.inventory) + ' legacy' : '') : 'Read the vCenter inventory'; }
+    case 'select': { const m = p.migrations || {}, all = (d.selected || 0) + (m.selected || 0);
+      return all ? n(all) + ' selected' + (m.selected ? ' · ' + n(m.selected) + ' to move' : '') : 'Choose what to import'; }
     case 'stage': return p.total ? n(p.total) + ' in the queue' : 'Namespaces and subnets';
     case 'waves': return p.waves ? plural(p.waves, 'wave') : 'Order the queue';
-    case 'execute': return p.in_flight ? n(p.in_flight) + ' in flight' : c.committed ? n(c.committed) + ' of ' + n(p.total) + ' committed' : 'Precheck, import, commit';
+    case 'execute': { const m = p.migrations || {}; return m.moving ? n(m.moving) + ' moving from legacy' : p.in_flight ? n(p.in_flight) + ' in flight' : c.committed ? n(c.committed) + ' of ' + n(p.total) + ' committed' : 'Move, precheck, import'; }
+    case 'validate': { const m = p.migrations || {}; return m.failed ? n(m.failed) + ' need attention' : 'After the move and the import'; }
     default: return '';
   }
 }
@@ -981,6 +993,7 @@ function renderTopbar() {
   const v = S.view, p = S.pulse, i = S.info;
   mount($('#topbar'), html`<div><h1>${v ? v.title : ''}</h1>${v && v.sub ? html`<div class="sub">${v.sub}</div>` : ''}</div>
     <span class="spacer"></span>
+    ${p && p.code_changed ? html`<span class="tag warn" title="The console's code was updated on disk after it started. Pages are already the new ones, the server logic is still the old one, so they can disagree. Stop the console and start it again.">${icon('refresh')} Restart the console: its code changed</span>` : ''}
     ${p && p.job ? html`<button class="jobchip" data-act="showJob" data-id="${p.job.id}"><span class="spinner"></span><span>${p.job.title}</span></button>` : ''}
     ${i ? html`<span class="ctxchip" data-tip="context" tabindex="0">ctx <b>${i.context || 'current'}</b></span>
       <span class="ctxchip" data-tip="commit_action" tabindex="0">commit <b class="${i.settings.commit_action === 'Auto' ? 'warn-text' : ''}">${i.settings.commit_action}</b></span>` : ''}
@@ -1162,6 +1175,10 @@ function wireEvents() {
 }
 
 // ---------------------------------------------------------------- pulse
+// Refresh the badges and the stepper now rather than at the next poll (after a change the user just made).
+function pulseSoon() {
+  GET('/api/pulse').then((p) => { S.pulse = Object.assign(S.pulse || {}, p); renderNav(); }).catch(() => {});
+}
 async function pulse() {
   let wait = 3000;
   try {

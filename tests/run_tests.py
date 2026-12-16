@@ -8058,7 +8058,619 @@ def t_web_reset_campaign():
             env.__exit__()
 
 
+
+# ===================================================================== cross-vCenter vMotion (xvc.py)
+# Everything the fakes do here is ASSUMED vSphere behaviour (tools/fake_vim.py). When the lab
+# confirms or contradicts an assumption, change the fake and keep these tests honest.
+class _XvcRig:
+    """A legacy vSphere 8 fake and a VCF fake sharing one world, plus a workspace with the maps."""
+
+    def __init__(self, tmp, src_vms=6, tgt_vms=5, fail="", odd=""):
+        sys.path.insert(0, str(ROOT / "tools"))
+        import fake_vcenter
+        import fake_vim
+        self.fv = fake_vcenter
+        self.world = fake_vim.World()
+        self.src, self.sp = fake_vcenter.serve(src_vms, profile="legacy", world=self.world)
+        self.tgt, self.tp = fake_vcenter.serve(tgt_vms, profile="vcf", world=self.world)
+        self.tmp = tmp
+        self.saved_env = dict(os.environ)
+        os.environ["FAKE_VC_XVC_FAIL"] = fail
+        os.environ["FAKE_VC_XVC_ODD"] = odd
+        self.src_url = "http://127.0.0.1:{}".format(self.sp)
+        self.tgt_url = "http://127.0.0.1:{}".format(self.tp)
+        self.cfg_path = _write_config(tmp, xvc_poll_interval_seconds=1, xvc_compliance_retry_seconds=0,
+                                      xvc_compliance_retries=4, storage_compliance_enforce=True)
+        Path(tmp, "folder-map.csv").write_text("folder,namespace\nProduction/Web,migration-testing-ns-kcvm5\n"
+                                               "Databases,testing-vpc-k826r\n", encoding="utf-8")
+        Path(tmp, "portgroup-map.csv").write_text("portgroup,namespace,subnet\n"
+                                                  "VLAN197-Prod,migration-testing-ns-kcvm5,subnet-local\n"
+                                                  "VLAN200-DB,migration-testing-ns-kcvm5,subnet-local\n",
+                                                  encoding="utf-8")
+        Path(tmp, "xvc-portgroup-map.csv").write_text("source_portgroup,target_portgroup\nOld-VLAN197,VLAN197-Prod\n"
+                                                      "Old-VLAN200,VLAN200-DB\n", encoding="utf-8")
+        self.env = _e2e_env(tmp, "happy")
+        self.env.update(VCFA_VC_SERVER=self.tgt_url, VCFA_VC_USER=fake_vcenter.USER,
+                        VCFA_VC_PASSWORD=fake_vcenter.PASSWORD, VCFA_XVC_SOURCE=self.src_url,
+                        VCFA_XVC_SOURCE_USER=fake_vcenter.LEGACY_USER,
+                        VCFA_XVC_SOURCE_PASSWORD=fake_vcenter.LEGACY_PASSWORD)
+        for k in ("VCFA_VC_SERVER", "VCFA_VC_USER", "VCFA_VC_PASSWORD", "VCFA_XVC_SOURCE",
+                  "VCFA_XVC_SOURCE_USER", "VCFA_XVC_SOURCE_PASSWORD"):
+            os.environ[k] = self.env[k]
+
+    def cli(self, *args, expect=0):
+        return _run_cli(["-c", self.cfg_path] + list(args), self.env, self.tmp, expect=expect)
+
+    def store(self):
+        from vcfaimport import state as st_mod
+        cfg = Config.load(self.cfg_path)
+        return cfg, st_mod.Store(str(Path(cfg.workdir) / "state.db"))
+
+    def connect(self):
+        self.cli("migrate", "connect", "--accept-thumbprint", self.fv.THUMBPRINT["vcf"])
+
+    def placed(self, *plan_args, **place):
+        self.connect()
+        self.cli("migrate", "plan", *plan_args)
+        args = ["migrate", "place", "--all"]
+        # these tests are about moving unless they say otherwise (clone is the console's default)
+        for k, v in dict(dict(cluster="PROD-CL01", vm_folder="Production/Web", datastore="vsanDatastore",
+                              policy="Gold", mode="move"), **place).items():
+            args += ["--" + k.replace("_", "-"), v]
+        return self.cli(*args, expect=None)
+
+    def migrator(self, cfg, store):
+        from vcfaimport import xvc
+        from vcfaimport.discovery import load_folder_map, load_network_map
+        src = xvc.source_creds(store, prompt=False)
+        tgt = xvc.target_creds(store, prompt=False)
+        return xvc.Migrator(store, cfg, src=src, tgt=tgt, locator=xvc.locator_creds(store, tgt, prompt=False),
+                            folder_map=load_folder_map(str(Path(self.tmp, "folder-map.csv"))),
+                            network_map=load_network_map(str(Path(self.tmp, "portgroup-map.csv"))),
+                            pg_map=xvc.pg_map_from_rows(xvc.read_pg_map_rows(str(Path(self.tmp, "xvc-portgroup-map.csv")))),
+                            log=lambda m: None, sleep=lambda s: None)
+
+    def close(self):
+        self.src.shutdown()
+        self.tgt.shutdown()
+        os.environ.clear()
+        os.environ.update(self.saved_env)
+
+
+@test("xvc: VI/JSON client -- login, fault types, absent objects, never a password in an error")
+def t_xvc_vijson_client():
+    from vcfaimport import vijson
+    with tempfile.TemporaryDirectory() as tmp:
+        rig = _XvcRig(tmp)
+        try:
+            bad = vijson.VimClient(rig.src_url, rig.fv.LEGACY_USER, "not-the-password")
+            try:
+                bad.connect()
+                raise AssertionError("a wrong password logged in")
+            except vijson.VimAuthFault as exc:
+                eq(exc.fault, "InvalidLogin")
+                assert "not-the-password" not in str(exc), str(exc)
+            c = vijson.VimClient(rig.src_url, rig.fv.LEGACY_USER, rig.fv.LEGACY_PASSWORD)
+            c.connect()
+            eq(c.about["version"], "8.0.2")
+            eq(c.get("VirtualMachine", "vm-424242", "config"), None, "a missing VM reads as absent")
+            eq(c.find_vm_by_instance_uuid("no-such-uuid"), None)
+            cfg = c.get("VirtualMachine", "vm-5000", "config")
+            eq(c.find_vm_by_instance_uuid(cfg["instanceUuid"]), "vm-5000")
+            c.close()
+        finally:
+            rig.close()
+    eq(vijson.redact('{"userName": "a", "password": "s3cr3t"}'), '{"userName": "a", "password": "***"}')
+    eq(vijson.norm_thumbprint("aa:bb cc"), vijson.norm_thumbprint("AABBCC"))
+
+
+@test("xvc: migration records -- one writer, a ledger line per change, placement locked once moving, "
+      "reset refused mid-move")
+def t_xvc_store_records():
+    from vcfaimport import state as st_mod
+    with tempfile.TemporaryDirectory() as tmp:
+        store = st_mod.Store(str(Path(tmp, "state.db")))
+        rec, created = store.upsert_migration("old-vc", "vm-5000", "leg-app-000", "uuid-1", "Legacy-Apps")
+        assert created and rec["state"] == st_mod.M_PENDING
+        _rec2, again = store.upsert_migration("old-vc", "vm-5000", "leg-app-000", "uuid-1", "Legacy-Apps")
+        assert not again, "the same source VM twice is one record"
+        store.set_mig_placement(rec["id"], {"cluster": "PROD-CL01"})
+        store.set_mig_state(rec["id"], st_mod.M_MIGRATING, task_moref="task-1", bump_attempts=True)
+        try:
+            store.set_mig_placement(rec["id"], {"cluster": "other"})
+            raise AssertionError("placement changed mid-move")
+        except st_mod.MigrationLocked:
+            pass
+        cfg = Config.from_dict({"workdir": tmp})
+        from vcfaimport import service as svc
+        blockers = svc.reset_preview(store, cfg)["blockers"]
+        assert any("moving between vCenters" in b for b in blockers), blockers
+        store.set_mig_state(rec["id"], st_mod.M_LANDED, target_moref="vm-9")
+        eq([h["to_state"] for h in store.mig_history(rec["id"])],
+           [st_mod.M_PENDING, st_mod.M_MIGRATING, st_mod.M_LANDED])
+        lines = [json.loads(x) for x in Path(store.ledger_path).read_text().splitlines()]
+        eq([x["to_state"] for x in lines if x.get("track") == "migrate"],
+           [st_mod.M_PENDING, st_mod.M_MIGRATING, st_mod.M_LANDED])
+        assert all(x["vcenter"] == "old-vc" for x in lines if x.get("track") == "migrate")
+        try:
+            store.set_mig_state(rec["id"], "teleported")
+            raise AssertionError("an unknown state was accepted")
+        except ValueError:
+            pass
+        store.close()
+
+
+@test("xvc: placement names resolve against the VCF catalog; unknown or ambiguous names are refused")
+def t_xvc_placement_resolution():
+    from vcfaimport import xvc
+    from vcfaimport.discovery import SelectionError
+    cat = {"clusters": {"c1": {"name": "PROD", "drs": True, "hosts": ["h1"], "pools": ["rp1", "rp2"]}},
+           "hosts": {"h1": {"name": "esx1", "cluster": "c1", "connection_state": "CONNECTED"}},
+           "pools": {"rp1": {"name": "Resources", "cluster": "c1"}, "rp2": {"name": "Migration", "cluster": "c1"}},
+           "folders": {"f1": {"path": "Migration/Wave1"}, "f2": {"path": "Other"}},
+           "datastores": {"d1": {"name": "vsan"}, "d2": {"name": "dup"}, "d3": {"name": "dup"}},
+           "portgroups": {}, "policies": {"p1": "Gold"}}
+    p = xvc.resolve_placement(cat, cluster="prod", vm_folder="/Migration/Wave1/", datastore="vsan", policy="Gold")
+    eq((p["cluster_id"], p["pool_id"], p["folder_id"], p["datastore_id"], p["policy_id"], p["host_id"]),
+       ("c1", "rp1", "f1", "d1", "p1", ""), "default pool is the cluster's Resources")
+    eq(xvc.resolve_placement(cat, cluster="c1", pool="Migration", host="esx1", vm_folder="Other",
+                             datastore="d1", policy="p1")["host_id"], "h1")
+    for kwargs, text in ((dict(cluster="nope"), "no cluster"), (dict(datastore="dup"), "ambiguous"),
+                         (dict(policy="Silver"), "storage policy"), (dict(host="esx9"), "host"),
+                         (dict(vm_folder=""), "--vm-folder")):
+        base = dict(cluster="PROD", vm_folder="Other", datastore="vsan", policy="Gold")
+        base.update(kwargs)
+        try:
+            xvc.resolve_placement(cat, **base)
+            raise AssertionError("accepted {}".format(kwargs))
+        except SelectionError as exc:
+            assert text in str(exc), (text, str(exc))
+    for bad in ({"source_portgroup": "a"}, "rows", [["a", "b"]]):
+        try:
+            xvc.pg_map_from_rows(bad if not isinstance(bad, dict) else [bad])
+            raise AssertionError("bad portgroup map accepted: {!r}".format(bad))
+        except SelectionError:
+            pass
+    eq(xvc.match_pg("Old-VLAN197", {"Old-*": {"target": "T", "switch": ""}})["target"], "T")
+
+
+@test("xvc: the source is never discovered into the import cache; source and target must differ")
+def t_xvc_server_guards():
+    with tempfile.TemporaryDirectory() as tmp:
+        rig = _XvcRig(tmp)
+        try:
+            rig.connect()
+            out = rig.cli("discover", "--vcenter", rig.src_url, "--user", rig.fv.LEGACY_USER, expect=2).stdout
+            assert "cross-vCenter source" in out, out
+            out = rig.cli("migrate", "connect", "--source", rig.tgt_url, "--source-user", rig.fv.USER,
+                          "--accept-thumbprint", "AA", expect=2).stdout
+            assert "different vCenter" in out or "same" in out, out
+            out = rig.cli("migrate", "run", expect=2).stdout
+            assert "--yes" in out, out
+        finally:
+            rig.close()
+
+
+@test("xvc: prechecks hold back, with a code, every VM that must not move -- and only those")
+def t_xvc_prechecks():
+    from vcfaimport import eligibility, state as st_mod
+    with tempfile.TemporaryDirectory() as tmp:
+        rig = _XvcRig(tmp, src_vms=9, odd="leg-app-000:encrypted,leg-db-001:vtpm,leg-web-002:iso,"
+                                           "leg-app-003:passthrough,leg-db-004:rdm,leg-web-005:shared,"
+                                           "leg-app-006:snapshot,leg-db-007:template,leg-web-008:task_running")
+        try:
+            rig.placed("--name", "leg-*")
+            cfg, store = rig.store()
+            with rig.migrator(cfg, store) as mig:
+                codes = {}
+                for rec in store.query_migrations():
+                    _spec, _s, holds = mig.prepare(rec)
+                    codes[rec["vm_name"]] = {h["code"] for h in eligibility.mig_blocking(holds)}
+            eq(codes["leg-app-000"], {"mig_encrypted"})
+            eq(codes["leg-db-001"], {"mig_encrypted"})
+            eq(codes["leg-web-002"], {"mig_host_media"})
+            eq(codes["leg-app-003"], {"mig_passthrough"})
+            eq(codes["leg-db-004"], {"mig_rdm"})
+            eq(codes["leg-web-005"], {"mig_shared_disk"})
+            eq(codes["leg-app-006"], set(), "a snapshot only warns")
+            eq(codes["leg-db-007"], {"mig_template"})
+            eq(codes["leg-web-008"], {"mig_task_running"})
+            # placement problems: DRS off without a host, a datastore the hosts do not mount, a policy the
+            # namespace does not offer, a folder with no namespace, an incompatible datastore
+            from vcfaimport import xvc
+            cat = store.get_meta(xvc.META_CATALOG)
+            rec = next(r for r in store.query_migrations() if r["vm_name"] == "leg-app-006")   # snapshot only
+            for place, code in ((dict(cluster="DMZ-CL01", vm_folder="Production/Web", datastore="DMZ-DS",
+                                      policy="Gold"), "mig_no_host_drs_off"),
+                                (dict(cluster="PROD-CL02", vm_folder="Production/Web", datastore="vsanDatastore",
+                                      policy="Gold"), "mig_ds_not_mounted"),
+                                (dict(cluster="PROD-CL01", vm_folder="Production/Web", datastore="vsanDatastore",
+                                      policy="Bronze"), "mig_policy_not_offered"),
+                                (dict(cluster="PROD-CL01", vm_folder="Legacy", datastore="vsanDatastore",
+                                      policy="Gold"), "mig_no_namespace"),
+                                (dict(cluster="PROD-CL01", vm_folder="Production/Web", datastore="vsanDatastore",
+                                      policy="DS2-Thick"), "mig_ds_policy_incompatible")):
+                store.set_mig_placement(rec["id"], xvc.resolve_placement(cat, **place))
+                with rig.migrator(cfg, store) as mig:
+                    _spec, _s, holds = mig.prepare(store.get_migration(rec["id"]))
+                assert code in {h["code"] for h in holds}, (code, holds)
+            # an unmapped source portgroup holds; the VCF side's own check (CPU) holds too
+            Path(tmp, "xvc-portgroup-map.csv").write_text("source_portgroup,target_portgroup\nOld-VLAN197,VLAN197-Prod\n")
+            store.set_mig_placement(rec["id"], xvc.resolve_placement(
+                cat, cluster="PROD-CL01", vm_folder="Production/Web", datastore="vsanDatastore", policy="Gold"))
+            os.environ["FAKE_VC_XVC_FAIL"] = "leg-app-006:check_error"
+            with rig.migrator(cfg, store) as mig:
+                spec, _s, holds = mig.prepare(store.get_migration(rec["id"]))
+            assert spec is None and "mig_check_failed" in {h["code"] for h in holds}, holds
+            for code in {h["code"] for h in holds}:
+                assert code in eligibility.CAUSES, "every hold code has a CAUSES entry: " + code
+            eq(store.get_migration(rec["id"])["state"], st_mod.M_PENDING, "a hold is a record, never a state")
+            store.close()
+        finally:
+            rig.close()
+
+
+@test("e2e: xvc -- legacy VMs move, verify, and flow through discover, stage, precheck and import")
+def t_e2e_xvc_happy():
+    with tempfile.TemporaryDirectory() as tmp:
+        rig = _XvcRig(tmp)
+        try:
+            _seed_cluster(tmp, ["migration-testing-ns-kcvm5"], ["migration-testing-ns-kcvm5/subnet-local"])
+            rig.cli("discover")
+            rig.placed("--folder", "Legacy-Apps")
+            out = rig.cli("migrate", "run", "--yes").stdout
+            assert "submitted 4, landed 4, verified 4" in out, out
+            assert "hunter2" not in out
+            status = json.loads(rig.cli("migrate", "status", "--json").stdout)
+            eq({r["state"] for r in status}, {"mig_verified"})
+            landed = [r["target_moref"] for r in status]
+            eq(len(rig.src.inventory["vms"]), 2, "four VMs left the legacy vCenter")
+            # hand-off: the ordinary pipeline, nothing special
+            rig.cli("discover")
+            status = json.loads(rig.cli("migrate", "status", "--json").stdout)
+            assert all(r["discovered"] for r in status), status
+            rig.cli("select", *sum([["--vm", m] for m in landed], []))
+            rig.cli("stage", "--map", "portgroup-map.csv", "--folder-map", "folder-map.csv")
+            rig.cli("precheck", "-y")
+            rig.cli("run", "-y")
+            vms = {v["moref"]: v for v in json.loads(rig.cli("vms", "--json").stdout)}
+            eq({vms[m]["state"] for m in landed}, {"committed"}, "landed VMs imported")
+            eq({vms[m]["namespace"] for m in landed}, {"migration-testing-ns-kcvm5"})
+            # the ServiceLocator password went to the source vCenter only, never to our disk
+            for p in Path(tmp, "run").rglob("*"):
+                if p.is_file():
+                    assert b"hunter2" not in p.read_bytes(), "password written to {}".format(p)
+        finally:
+            rig.close()
+
+
+@test("e2e: xvc -- a move that fails before switchover leaves the VM on the source, and retry moves it")
+def t_e2e_xvc_failure_retry():
+    with tempfile.TemporaryDirectory() as tmp:
+        rig = _XvcRig(tmp, fail="leg-app-000:pre_switchover")
+        try:
+            rig.placed("--name", "leg-app-000")
+            out = rig.cli("migrate", "run", "--yes", expect=4).stdout
+            assert "did not move 1" in out, out
+            rec = json.loads(rig.cli("migrate", "status", "--json").stdout)[0]
+            eq(rec["state"], "mig_failed")
+            assert "NetworkCopyFault" in rec["message"], rec
+            assert "vm-5000" in rig.src.inventory["vms"], "the VM is still on the source"
+            rig.cli("migrate", "retry", "--id", str(rec["id"]))
+            os.environ["FAKE_VC_XVC_FAIL"] = ""
+            out = rig.cli("migrate", "run", "--yes").stdout
+            assert "verified 1" in out, out
+            rec = json.loads(rig.cli("migrate", "status", "--json").stdout)[0]
+            eq((rec["state"], rec["attempts"]), ("mig_verified", 2))
+        finally:
+            rig.close()
+
+
+@test("e2e: xvc -- after a crash, reconcile settles moves from where each VM is, never from memory")
+def t_e2e_xvc_reconcile():
+    from vcfaimport import state as st_mod
+    with tempfile.TemporaryDirectory() as tmp:
+        rig = _XvcRig(tmp, fail="leg-web-002:lost_task")
+        try:
+            rig.placed("--name", "leg-app-000", "--name", "leg-web-002")
+            cfg, store = rig.store()
+            a, b = store.query_migrations()
+            # crash 1: write-ahead done, relocate never sent -> VM still on the source
+            store.set_mig_state(a["id"], st_mod.M_MIGRATING, plan={"instance_uuid": a["instance_uuid"]},
+                                message="submitting")
+            # crash 2: the move happened but its task aged out before we read it
+            with rig.migrator(cfg, store) as mig:
+                spec, summary, _h = mig.prepare(b)
+                store.set_mig_state(b["id"], st_mod.M_MIGRATING, plan=summary)
+                task = mig.svim.invoke("VirtualMachine", b["src_moref"], "RelocateVM_Task", {"spec": spec})
+                store.set_mig_state(b["id"], st_mod.M_MIGRATING, task_moref=task["value"])
+            store.close()
+            rig.cli("migrate", "reconcile")
+            states = {r["vm_name"]: r["state"] for r in json.loads(rig.cli("migrate", "status", "--json").stdout)}
+            eq(states, {"leg-app-000": "mig_failed", "leg-web-002": "mig_verified"})
+        finally:
+            rig.close()
+
+
+@test("e2e: xvc -- after landing: a wrong policy fails the checks; compliance lag ends verified")
+def t_e2e_xvc_post_checks():
+    with tempfile.TemporaryDirectory() as tmp:
+        rig = _XvcRig(tmp, fail="leg-app-000:wrong_policy_after,leg-web-002:compliance_lag")
+        try:
+            rig.placed("--name", "leg-app-000", "--name", "leg-web-002")
+            rig.cli("migrate", "run", "--yes", expect=4)
+            recs = {r["vm_name"]: r for r in json.loads(rig.cli("migrate", "status", "--json").stdout)}
+            eq(recs["leg-app-000"]["state"], "mig_post_failed")
+            assert "storage_policy" in recs["leg-app-000"]["message"], recs["leg-app-000"]
+            eq(recs["leg-web-002"]["state"], "mig_verified")
+        finally:
+            rig.close()
+
+
+@test("e2e: xvc -- a held workspace turns `migrate run` away (exit 7)")
+def t_e2e_xvc_lock():
+    from vcfaimport import service as svc
+    with tempfile.TemporaryDirectory() as tmp:
+        rig = _XvcRig(tmp)
+        try:
+            rig.placed("--name", "leg-app-000")
+            cfg, store = rig.store()
+            store.close()
+            with svc.WorkspaceLock(cfg, "test"):
+                rig.cli("migrate", "run", "--yes", expect=7)
+        finally:
+            rig.close()
+
+
+@test("web: xvc -- legacy vCenter through the stages: discover, select, map & stage, move, queue")
+def t_web_xvc():
+    with tempfile.TemporaryDirectory() as tmp:
+        rig = _XvcRig(tmp)
+        c = None
+        try:
+            Path(tmp, "xvc-portgroup-map.csv").unlink()
+            c = _Console(tmp, cfg=Config.load(rig.cfg_path))
+            creds = {"source_server": rig.src_url, "source_user": rig.fv.LEGACY_USER,
+                     "source_password": rig.fv.LEGACY_PASSWORD}
+            status, data, _ = c.call("POST", "/api/run/migrate_connect", creds)
+            eq(status, 400, "no thumbprint, no connect")
+            assert "thumbprint" in data["error"], data
+            eq(c.ok("POST", "/api/migrate/thumbprint", {"server": rig.tgt_url})["plain_http"], True)
+            job = c.ok("POST", "/api/run/migrate_connect", dict(creds, accept_thumbprint=rig.fv.THUMBPRINT["vcf"]))["job"]
+            eq(c.wait(job)["status"], "succeeded")
+            ov = c.ok("GET", "/api/migrate")
+            eq(ov["source"]["server"], rig.src_url)
+            assert ov["creds"]["source_in_memory"] and ov["catalog"]["clusters"], ov["creds"]
+            # Discover (legacy side): later jobs reuse the in-memory credentials
+            eq(c.wait(c.ok("POST", "/api/run/migrate_inventory", {})["job"])["status"], "succeeded")
+            eq(len(c.ok("GET", "/api/migrate")["inventory"]["vms"]), 6)
+            # Select
+            eq(c.call("POST", "/api/migrate/select", {})[0], 400, "nothing named, nothing selected")
+            eq(c.ok("POST", "/api/migrate/select", {"folders": ["Legacy-Apps"]})["selected"], 4)
+            # Map & Stage
+            eq(c.call("PUT", "/api/migrate/pgmap", {"rows": "nope"})[0], 400)
+            c.ok("PUT", "/api/migrate/pgmap", {"rows": [
+                {"source_portgroup": "Old-VLAN197", "target_portgroup": "VLAN197-Prod"},
+                {"source_portgroup": "Old-VLAN200", "target_portgroup": "VLAN200-DB"}]})
+            eq(c.call("PUT", "/api/migrate/landing", {"rows": [{"source_folder": "Legacy-Apps", "cluster": "PROD-CL01"}]})[0],
+               400, "an incomplete landing spot is refused")
+            eq(c.call("PUT", "/api/migrate/landing", {"rows": [{"source_folder": "Legacy-Apps", "cluster": "PROD-CL01",
+                                                               "vm_folder": "Production/Web", "datastore": "vsanDatastore",
+                                                               "policy": "Gold"}]})[0], 400, "no namespace, no landing spot")
+            c.ok("PUT", "/api/migrate/landing", {"rows": [{"source_folder": "Legacy-Apps",
+                                                         "namespace": "migration-testing-ns-kcvm5", "cluster": "PROD-CL01",
+                                                         "vm_folder": "Legacy", "datastore": "vsanDatastore",
+                                                         "policy": "Gold"}]})
+            prev = c.ok("POST", "/api/stage/preview", {"wave_mode": "wave", "wave": 2})
+            eq((len(prev["legacy"]["records"]), prev["legacy"]["problems"]), (4, []))
+            eq({r["namespace"] for r in prev["legacy"]["records"]}, {"migration-testing-ns-kcvm5"})
+            out = c.ok("POST", "/api/stage", {"wave_mode": "wave", "wave": 2})
+            eq(out["legacy_staged"], 4)
+            recs = c.ok("GET", "/api/migrate")["records"]
+            eq({(r["wave"], r["placement"]["cluster"]) for r in recs}, {(2, "PROD-CL01")})
+            ids = [r["id"] for r in recs]
+            # Waves: a legacy VM changes wave before it moves
+            eq(c.ok("POST", "/api/migrate/wave", {"ids": ids[:1], "wave": 3})["moved"], 1)
+            # Execute: precheck the moves, then move wave 2 only
+            eq(c.wait(c.ok("POST", "/api/run/migrate_check", {"wave": 2})["job"])["status"], "succeeded")
+            assert all(not r["blocked"] for r in c.ok("GET", "/api/migrate")["records"] if r["wave"] == 2)
+            assert any(r["holds"] for r in c.ok("GET", "/api/migrate")["records"]), "a powered-off VM carries a note"
+            # a map changes: the saved check results no longer describe the VMs, so they are not shown as current
+            maps = c.ok("GET", "/api/maps")
+            c.ok("PUT", "/api/maps", {"folder_rows": maps["folder"]["rows"]})
+            ov = c.ok("GET", "/api/migrate")
+            assert not any(r["holds"] for r in ov["records"]) and "maps" in ov["checks_cleared"], ov["checks_cleared"]
+            eq(c.wait(c.ok("POST", "/api/run/migrate_check", {"wave": 2})["job"])["status"], "succeeded")
+            eq(c.call("POST", "/api/run/migrate_run", {"wave": 2})[0], 400, "a move needs confirm")
+            c.wait(c.ok("POST", "/api/run/migrate_run", {"wave": 2, "confirm": True})["job"])
+            recs = {r["id"]: r for r in c.ok("GET", "/api/migrate")["records"]}
+            eq(recs[ids[0]]["state"], "mig_pending", "wave 3 did not move")
+            moved = [r for r in recs.values() if r["wave"] == 2]
+            eq({(r["state"], bool(r["handed_off_at"])) for r in moved}, {("mig_verified", True)})
+            # ... and joined the import queue in their wave, ready for precheck
+            queued = {v["moref"]: v for v in c.ok("GET", "/api/vms")["vms"]}
+            for r in moved:
+                q = queued[r["target_moref"]]
+                eq((q["state"], q["wave"], q["namespace"]), ("pending", 2, "migration-testing-ns-kcvm5"))
+            eq(c.ok("GET", "/api/pulse")["migrations"]["landed"], 3)
+            assert Path(tmp, "xvc-portgroup-map.csv").is_file() and Path(tmp, "xvc-landing-map.csv").is_file()
+        finally:
+            if c:
+                c.close()
+            rig.close()
+
+@test("e2e: xvc clone -- the original is shut down, copied with its MACs, kept powered off and annotated; "
+      "the clone joins the import queue")
+def t_e2e_xvc_clone():
+    with tempfile.TemporaryDirectory() as tmp:
+        rig = _XvcRig(tmp)
+        try:
+            out = rig.placed("--name", "leg-app-003", mode="clone")
+            assert out.returncode == 0, out.stdout
+            run = rig.cli("migrate", "run", "--yes").stdout
+            assert "cloned as" in run and "verified 1" in run, run
+            rec = json.loads(rig.cli("migrate", "status", "--json").stdout)[0]
+            eq(rec["state"], "mig_verified")
+            orig = rig.src.inventory["vms"]["vm-5003"]
+            eq(orig["power_state"], "POWERED_OFF", "the original is kept, powered off")
+            assert "Cloned to" in orig.get("_annotation", ""), orig.get("_annotation")
+            clone = rig.tgt.inventory["vms"][rec["target_moref"]]
+            eq(clone["power_state"], "POWERED_ON", "the clone runs, as the original did")
+            eq(clone["_detail"]["nics"]["4000"]["mac_address"], orig["_detail"]["nics"]["4000"]["mac_address"])
+            eq(clone["_extra"]["vcfa.xvc.source"], orig["_uuid"])
+            assert clone["_uuid"] != orig["_uuid"], "a clone has its own identity"
+            assert rec["handed_off_at"], "the clone joined the import queue"
+        finally:
+            rig.close()
+
+
+@test("e2e: xvc clone -- a failed copy powers the original back on and names the partial clone; a guest "
+      "that will not shut down is never forced, and nothing is cloned")
+def t_e2e_xvc_clone_failures():
+    with tempfile.TemporaryDirectory() as tmp:
+        rig = _XvcRig(tmp, fail="leg-app-003:clone_fail,leg-db-004:shutdown_hang")
+        try:
+            Path(rig.cfg_path).write_text(Path(rig.cfg_path).read_text() + "xvc_shutdown_timeout_seconds = 1\n")
+            rig.placed("--name", "leg-app-003", "--name", "leg-db-004", mode="clone")
+            rig.cli("migrate", "run", "--yes", expect=4)
+            recs = {r["vm_name"]: r for r in json.loads(rig.cli("migrate", "status", "--json").stdout)}
+            eq(recs["leg-app-003"]["state"], "mig_failed")
+            assert "powered on again" in recs["leg-app-003"]["message"], recs["leg-app-003"]["message"]
+            assert "partial clone" in recs["leg-app-003"]["message"], recs["leg-app-003"]["message"]
+            eq(rig.src.inventory["vms"]["vm-5003"]["power_state"], "POWERED_ON", "never left down")
+            eq(recs["leg-db-004"]["state"], "mig_failed")
+            assert "did not shut down in time" in recs["leg-db-004"]["message"], recs["leg-db-004"]["message"]
+            eq(rig.src.inventory["vms"]["vm-5004"]["power_state"], "POWERED_ON", "never forced off")
+            assert not any(v["name"] == "leg-db-004" for v in rig.tgt.inventory["vms"].values()), "nothing cloned"
+        finally:
+            rig.close()
+
+
+@test("e2e: xvc clone -- a run that ended after shutting the original down powers it back on at reconcile")
+def t_e2e_xvc_clone_reconcile():
+    from vcfaimport import state as st_mod
+    with tempfile.TemporaryDirectory() as tmp:
+        rig = _XvcRig(tmp)
+        try:
+            rig.placed("--name", "leg-app-003", mode="clone")
+            cfg, store = rig.store()
+            rec = store.query_migrations()[0]
+            store.set_mig_state(rec["id"], st_mod.M_MIGRATING, plan={"mode": "clone", "phase": "shutdown",
+                                                                     "src_was_on": True,
+                                                                     "instance_uuid": rec["instance_uuid"]})
+            store.close()
+            rig.src.inventory["vms"]["vm-5003"]["power_state"] = "POWERED_OFF"     # shut down, then the run ended
+            rig.cli("migrate", "reconcile")
+            rec = json.loads(rig.cli("migrate", "status", "--json").stdout)[0]
+            eq(rec["state"], "mig_failed")
+            eq(rig.src.inventory["vms"]["vm-5003"]["power_state"], "POWERED_ON")
+        finally:
+            rig.close()
+
+
+@test("web: the console says when its own code changed on disk after it started (new pages, old server logic)")
+def t_web_code_changed():
+    import time as _t
+    with tempfile.TemporaryDirectory() as tmp:
+        c = _Console(tmp)
+        try:
+            eq(c.ok("GET", "/api/pulse")["code_changed"], False, "fresh start")
+            c.app._code_stamp = 1.0                 # as if the files changed after the console started
+            eq(c.ok("GET", "/api/pulse")["code_changed"], True)
+            c.app._code_stamp = _t.time() + 3600
+            eq(c.ok("GET", "/api/pulse")["code_changed"], False)
+        finally:
+            c.close()
+
+
+@test("xvc: a live vMotion across distributed-switch versions warns at Stage and precheck; an older target switch "
+      "holds the VM; a clone or a powered-off VM is not warned")
+def t_xvc_vds_versions():
+    from vcfaimport import xvc
+    eq(xvc.vds_finding("move", True, "8.0.0", "9.0.0")[0], "mig_vds_live")
+    eq(xvc.vds_finding("clone", True, "8.0.0", "9.0.0"), None, "a cold copy hands no running port over")
+    eq(xvc.vds_finding("move", False, "8.0.0", "9.0.0"), None, "nor does a powered-off move")
+    eq(xvc.vds_finding("clone", False, "9.1.0", "9.0.0")[0], "mig_vds_downgrade", "older target, whatever the mode")
+    eq(xvc.vds_finding("move", True, "", "9.0.0"), None, "unread is not a warning")
+    with tempfile.TemporaryDirectory() as tmp:
+        rig = _XvcRig(tmp)
+        c = None
+        try:
+            c = _Console(tmp, cfg=Config.load(rig.cfg_path))
+            creds = {"source_server": rig.src_url, "source_user": rig.fv.LEGACY_USER,
+                     "source_password": rig.fv.LEGACY_PASSWORD, "accept_thumbprint": rig.fv.THUMBPRINT["vcf"]}
+            c.wait(c.ok("POST", "/api/run/migrate_connect", creds)["job"])
+            c.wait(c.ok("POST", "/api/run/migrate_inventory", {})["job"])
+            c.ok("POST", "/api/migrate/select", {"folders": ["Legacy-Apps"]})
+            row = {"source_folder": "/", "namespace": "migration-testing-ns-kcvm5", "cluster": "PROD-CL01",
+                   "vm_folder": "Production/Web", "datastore": "vsanDatastore", "policy": "Gold"}
+            prev = c.ok("POST", "/api/stage/preview", {"landing_rows": [row]})["legacy"]["records"]
+            eq({r["placement"]["mode"] for r in prev}, {"clone"}, "no mode means clone")
+            assert not any(r["warning"] for r in prev), prev
+            prev = c.ok("POST", "/api/stage/preview", {"landing_rows": [dict(row, mode="move")]})["legacy"]["records"]
+            on = {r["vm_name"] for r in prev if r["warning"]}
+            eq(on, {"leg-app-003", "leg-web-002"}, "the powered-on VMs set to move")
+            assert all("VDS 8.0.0 to VDS 9.0.0" in r["warning"] for r in prev if r["warning"]), prev
+        finally:
+            if c:
+                c.close()
+            rig.close()
+
+
+@test("xvc: moves run up to xvc_parallel at once but never past the per-legacy-host and per-datastore limits; "
+      "each landing records its rate and downtime, and a wave is estimated from them")
+def t_xvc_concurrency_and_throughput():
+    import time as _t
+    from vcfaimport import state as st_mod, xvc
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = Config.from_dict({"workdir": tmp, "xvc_parallel": 8, "xvc_max_per_source_host": 2,
+                                "xvc_max_per_datastore": 3})
+        cfg.validate()
+        try:
+            Config.from_dict({"workdir": tmp, "xvc_parallel": 9}).validate()
+            raise AssertionError("xvc_parallel 9 accepted")
+        except Exception as exc:          # noqa: BLE001
+            assert "between 1 and 8" in str(exc), exc
+        store = st_mod.Store(str(Path(tmp, "s.db")))
+        store.set_meta(xvc.META_PIN, {"server": "vcf", "instance_uuid": "u"})
+        store.set_meta(xvc.META_CATALOG, {"clusters": {}})
+        creds = xvc.Creds("http://127.0.0.1:1", "u", "p")
+        mig = xvc.Migrator(store, cfg, src=creds, tgt=creds, locator=creds, log=lambda m: None)
+        hosts = {"vm-1": "host-a", "vm-2": "host-a", "vm-3": "host-a", "vm-4": "host-b", "vm-5": "host-b", "vm-6": ""}
+        mig._src_host = lambda rec: hosts[rec["src_moref"]]
+        mig._queue = [{"src_moref": m, "placement": {"datastore_id": "ds-1" if m != "vm-6" else "ds-2"}}
+                      for m in sorted(hosts)]
+        picked = []
+        while True:
+            rec = mig._next_ready()
+            if rec is None:
+                break
+            picked.append(rec["src_moref"])
+            mig._in_flight.append({"host": rec["_host"], "datastore": rec["_datastore"]})
+        # ds-1 takes 3: vm-1, vm-2 (host-a full at 2), then vm-4 (host-b); vm-6 on ds-2 with an unread host goes too
+        eq(picked, ["vm-1", "vm-2", "vm-4", "vm-6"])
+        eq([r["src_moref"] for r in mig._queue], ["vm-3", "vm-5"], "they wait for a free host and datastore")
+        # a landing records rate and downtime
+        plan = {"t_start": _t.time() - 300, "t_off": _t.time() - 120, "need_gb": 20, "mode": "clone", "src_was_on": True}
+        m = mig._measure({"plan": plan})
+        assert 1.9 < m["copy_min"] < 2.1 and 9 < m["gb_per_min"] < 11 and 1.9 < m["downtime_min"] < 2.1, m
+        eq(mig._measure({"plan": m}), m, "measured once")
+        # the estimate uses what landed
+        store.upsert_xvc_discovered("old", [{"moref": "vm-%d" % i, "name": "v%d" % i, "disks_gb": 40} for i in range(1, 6)])
+        for i in range(1, 6):
+            rec, _c = store.upsert_migration("old", "vm-%d" % i, "v%d" % i, "u%d" % i)
+            store.set_mig_stage(rec["id"], {"mode": "clone"}, 1, "ns")
+        done = store.query_migrations()[0]
+        store.set_mig_state(done["id"], st_mod.M_VERIFIED, plan=dict(m))
+        est = xvc.wave_estimate(store, cfg, 1)
+        eq((est["measured"], est["vms"], est["gb"]), (1, 4, 160.0))
+        assert 3.5 < est["minutes"] < 4.5, est            # 160 GB / (10 GB/min x 4 at once)
+        assert 3.5 < est["clone_downtime_min"] < 4.5, est  # the largest clone: 40 GB at 10 GB/min
+        store.close()
+
+
 UNIT = [
+    t_web_code_changed, t_xvc_concurrency_and_throughput, t_xvc_store_records, t_xvc_placement_resolution,
     t_terms_cli, t_terms_prompt_and_missing, t_terms_console,
     t_store_clear_campaign,
     t_activity_now, t_activity_timeline, t_web_activity,
@@ -8118,6 +8730,9 @@ UNIT = [
 ]
 
 E2E = [
+    t_xvc_vijson_client, t_xvc_server_guards, t_xvc_prechecks, t_e2e_xvc_happy, t_e2e_xvc_failure_retry,
+    t_e2e_xvc_reconcile, t_e2e_xvc_post_checks, t_e2e_xvc_lock, t_web_xvc,
+    t_e2e_xvc_clone, t_e2e_xvc_clone_failures, t_e2e_xvc_clone_reconcile, t_xvc_vds_versions,
     t_e2e_reset_campaign, t_web_reset_campaign,
     t_e2e_wave_cleanup, t_web_wave_cleanup, t_e2e_precheck_storage_release, t_e2e_vm_deleted_before_commit,
     t_e2e_portgroups_subnets,

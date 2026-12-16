@@ -120,6 +120,19 @@ class Config:
     # ---- notifications ([[notify]] tables; see README) -----------------------
     notify: List[Dict[str, Any]] = field(default_factory=list)
 
+    # ---- cross-vCenter vMotion ([xvc]; xvc.py) ----------------------------------
+    # Moves from a legacy vSphere 8.0U1+ vCenter onto the VCF vCenter. Nothing here does anything
+    # until `migrate connect` registers a source.
+    xvc_parallel: int = 4                   # moves / clones in flight at once (1-8)
+    xvc_max_per_source_host: int = 2        # ... reading from one legacy ESXi host
+    xvc_max_per_datastore: int = 2          # ... writing to one VCF datastore
+    xvc_poll_interval_seconds: int = 10
+    xvc_task_timeout_minutes: int = 240     # only reported; a move is never cancelled automatically
+    xvc_ds_headroom_pct: int = 10           # free space needed on the datastore beyond the disks
+    xvc_compliance_retries: int = 6         # live compliance reads after landing (SPBM lags)
+    xvc_compliance_retry_seconds: int = 20
+    xvc_shutdown_timeout_seconds: int = 600 # clone mode: how long the original's guest may take to shut down
+
     # ---- naming -----------------------------------------------------------
     batch_name_prefix: str = "imp"
 
@@ -213,6 +226,15 @@ class Config:
         if bad:
             raise ConfigError("require_approval accepts {}; not {}".format(
                 ", ".join(APPROVABLE_STAGES), ", ".join(bad)))
+        for key in ("xvc_parallel", "xvc_max_per_source_host", "xvc_max_per_datastore"):
+            if not 1 <= int(getattr(self, key)) <= 8:
+                raise ConfigError("{} must be between 1 and 8".format(key))
+        for key in ("xvc_poll_interval_seconds", "xvc_task_timeout_minutes", "xvc_compliance_retries",
+                    "xvc_shutdown_timeout_seconds"):
+            if int(getattr(self, key)) < 1:
+                raise ConfigError("{} must be >= 1".format(key))
+        if int(self.xvc_ds_headroom_pct) < 0 or int(self.xvc_compliance_retry_seconds) < 0:
+            raise ConfigError("xvc_ds_headroom_pct and xvc_compliance_retry_seconds must be >= 0")
         for port in self.verify_ports:
             if not isinstance(port, int) or not 0 < port < 65536:
                 raise ConfigError("verify_ports must be TCP port numbers, not {!r}".format(port))
@@ -309,6 +331,18 @@ storage_compliance_enforce = true   # refuse a VM not COMPLIANT, or on a policy 
 # type   = "teams"            # teams | slack | webhook | email
 # url    = "https://example.webhook.office.com/..."
 # events = ["job_failed", "circuit_breaker", "awaiting_commit", "approval_requested"]
+
+[xvc]
+# Cross-vCenter vMotion from a legacy vSphere 8.0U1+ vCenter (`migrate --help`)
+# xvc_parallel                 = 4    # moves / clones in flight at once (1-8)
+# xvc_max_per_source_host      = 2    # ... reading from one legacy ESXi host
+# xvc_max_per_datastore        = 2    # ... writing to one VCF datastore
+# xvc_poll_interval_seconds    = 10
+# xvc_task_timeout_minutes     = 240  # reported only; never cancels a move
+# xvc_ds_headroom_pct          = 10   # datastore free space beyond the VM's disks
+# xvc_compliance_retries       = 6    # live storage-compliance reads after landing
+# xvc_compliance_retry_seconds = 20
+# xvc_shutdown_timeout_seconds = 600  # clone mode: guest shutdown of the original; never forced
 
 [naming]
 batch_name_prefix = "imp"

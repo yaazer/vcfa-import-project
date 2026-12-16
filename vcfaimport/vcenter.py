@@ -907,6 +907,8 @@ def _facts(detail: Dict[str, Any]) -> Dict[str, Any]:
         "iso_connected": any((c.get("backing") or {}).get("type") == "ISO_FILE"
                              and c.get("state", "CONNECTED") == "CONNECTED" for c in cdroms),
         "nic_states": [n.get("state", "") for n in entries("nics")],
+        # links a VM moved here by cross-vCenter vMotion to its source record (xvc.py); "" when unread
+        "instance_uuid": str(((detail or {}).get("identity") or {}).get("instance_uuid") or ""),
     }
 
 
@@ -1025,8 +1027,10 @@ def discover(
     progress: Optional[Callable[[int, int], None]] = None,
     log: Optional[Callable[[str], None]] = None,
     extras: Optional[Dict[str, Any]] = None,
+    only_morefs: Optional[Sequence[str]] = None,
 ) -> List[DiscoveredVm]:
-    """Pull the full VM inventory. One list call, then details in parallel."""
+    """Pull the full VM inventory. One list call, then details in parallel. `only_morefs` reads just those
+    VMs (cross-vCenter hand-off); such a pass is never a basis for removing anything."""
     say = log or (lambda msg: None)
 
     def timed(label: str, start: float) -> None:
@@ -1035,6 +1039,9 @@ def discover(
     say("listing virtual machines...")
     t0 = time.perf_counter()
     listing = client.list_vms(power_state=power_state)
+    if only_morefs is not None:
+        wanted = set(only_morefs)
+        listing = [e for e in listing if e.get("vm") in wanted]
     say("  {} VM(s) returned".format(len(listing)))
     timed("list", t0)
     if not listing:

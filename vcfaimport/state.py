@@ -241,6 +241,90 @@ CREATE INDEX IF NOT EXISTS idx_verif_moref ON verifications(moref);
 """
 
 
+# Cross-vCenter vMotion (xvc.py): one row per source VM moved from a legacy vCenter to the
+# VCF vCenter. Separate from vms/transitions on purpose: a source moref can collide with a VCF
+# moref, and nothing the import pipeline counts (waves, estimates, overview) may change meaning.
+MIG_SCHEMA = """
+CREATE TABLE IF NOT EXISTS migrations (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    src_vc         TEXT NOT NULL,
+    src_moref      TEXT NOT NULL,
+    instance_uuid  TEXT NOT NULL DEFAULT '',
+    vm_name        TEXT NOT NULL DEFAULT '',
+    src_folder     TEXT NOT NULL DEFAULT '',
+    state          TEXT NOT NULL,
+    placement_json TEXT NOT NULL DEFAULT '{}',   -- what the operator chose (names)
+    plan_json      TEXT NOT NULL DEFAULT '{}',   -- what was submitted (ids), never a password
+    task_moref     TEXT NOT NULL DEFAULT '',
+    target_vc      TEXT NOT NULL DEFAULT '',
+    target_moref   TEXT NOT NULL DEFAULT '',
+    post_check_json TEXT NOT NULL DEFAULT '{}',
+    progress       INTEGER NOT NULL DEFAULT 0,
+    attempts       INTEGER NOT NULL DEFAULT 0,
+    message        TEXT NOT NULL DEFAULT '',
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL,
+    submitted_at   TEXT,
+    landed_at      TEXT,
+    UNIQUE (src_vc, src_moref)
+);
+CREATE INDEX IF NOT EXISTS idx_mig_state ON migrations(state);
+CREATE INDEX IF NOT EXISTS idx_mig_uuid  ON migrations(instance_uuid);
+
+CREATE TABLE IF NOT EXISTS mig_transitions (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts         TEXT NOT NULL,
+    mig_id     INTEGER NOT NULL,
+    src_vc     TEXT NOT NULL,
+    src_moref  TEXT NOT NULL,
+    vm_name    TEXT NOT NULL DEFAULT '',
+    from_state TEXT,
+    to_state   TEXT NOT NULL,
+    task       TEXT,
+    target_moref TEXT,
+    message    TEXT,
+    attempt    INTEGER,
+    actor      TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_migtr_mig ON mig_transitions(mig_id);
+
+-- The legacy vCenter's VMs as last read (Discover), and which are selected to move (Select).
+CREATE TABLE IF NOT EXISTS xvc_discovered (
+    src_vc        TEXT NOT NULL,
+    moref         TEXT NOT NULL,
+    name          TEXT NOT NULL DEFAULT '',
+    folder        TEXT NOT NULL DEFAULT '',
+    cluster       TEXT NOT NULL DEFAULT '',
+    power_state   TEXT NOT NULL DEFAULT '',
+    cpu_count     INTEGER NOT NULL DEFAULT 0,
+    memory_mb     INTEGER NOT NULL DEFAULT 0,
+    tools_status  TEXT NOT NULL DEFAULT '',
+    networks      TEXT NOT NULL DEFAULT '',
+    disks_gb      REAL NOT NULL DEFAULT 0,
+    instance_uuid TEXT NOT NULL DEFAULT '',
+    selected      INTEGER NOT NULL DEFAULT 0,
+    discovered_at TEXT NOT NULL,
+    PRIMARY KEY (src_vc, moref)
+);
+"""
+
+M_PENDING = "mig_pending"            # planned; not moved
+M_MIGRATING = "mig_migrating"        # written BEFORE the relocate is submitted; unknown stays here
+M_LANDED = "mig_landed"              # found on the target; post-move checks not passed (yet)
+M_VERIFIED = "mig_verified"          # landed and every post-move check passed
+M_POST_FAILED = "mig_post_failed"    # landed, but a post-move check failed (datastore, policy, NIC, ...)
+M_FAILED = "mig_failed"              # still on the source; retryable
+M_SKIPPED = "mig_skipped"            # excluded by the operator
+MIG_STATES = (M_PENDING, M_MIGRATING, M_LANDED, M_VERIFIED, M_POST_FAILED, M_FAILED, M_SKIPPED)
+# A placement may only change while the VM has not left (or tried to leave) the source.
+MIG_PLACEABLE_STATES = (M_PENDING, M_FAILED)
+MIG_ON_TARGET_STATES = (M_LANDED, M_VERIFIED, M_POST_FAILED)
+
+
+class MigrationLocked(Exception):
+    """A migration record that may not change in its current state."""
+
+
 # Columns added after the first release. CREATE TABLE IF NOT EXISTS will not add
 # them to a database that already exists, so _migrate() does it explicitly.
 ADDED_COLUMNS = {
@@ -284,6 +368,11 @@ ADDED_COLUMNS = {
     "events": [
         ("actor", "TEXT"),
     ],
+    "migrations": [
+        ("wave", "INTEGER NOT NULL DEFAULT 0"),           # the wave it moves (and then imports) in
+        ("namespace", "TEXT NOT NULL DEFAULT ''"),        # where it is imported (landing map)
+        ("handed_off_at", "TEXT"),                         # discovered + staged into the import queue
+    ],
 }
 
 # When a VM reaches one of these states, stamp the matching column.
@@ -295,6 +384,16 @@ STATE_TIMESTAMPS = {
     S_COMMITTED: "committed_at",
     S_ROLLED_BACK: "rolled_back_at",
 }
+
+
+def _mig_row(row: sqlite3.Row) -> Dict[str, Any]:
+    rec = dict(row)
+    for col in ("placement_json", "plan_json", "post_check_json"):
+        try:
+            rec[col[:-5]] = json.loads(rec.get(col) or "{}")
+        except json.JSONDecodeError:
+            rec[col[:-5]] = {}
+    return rec
 
 
 def _now() -> str:
@@ -351,6 +450,7 @@ class Store:
         self.conn.execute("PRAGMA foreign_keys=ON")
         with closing(self.conn.cursor()) as cur:
             cur.executescript(SCHEMA)
+            cur.executescript(MIG_SCHEMA)
         self.conn.commit()
         self._migrate()
 
@@ -379,7 +479,7 @@ class Store:
     # server belong to the workspace and survive a reset; so does the discovered
     # inventory when asked (its per-VM choices are cleared either way).
     CAMPAIGN_TABLES = ("vms", "batches", "transitions", "wave_info", "events", "schedules",
-                       "approvals", "verifications")
+                       "approvals", "verifications", "migrations", "mig_transitions")
     CAMPAIGN_META = ("run_id", "inventory_path")
     DISCOVERY_META = ("discovered_at", "vc_networks", "vc_namespaces", "vc_subnets", "vc_storage_policies")
 
@@ -400,8 +500,10 @@ class Store:
             self.conn.execute("DELETE FROM meta WHERE key IN ({})".format(",".join("?" * len(meta))), meta)
             if keep_discovered:
                 self.conn.execute("UPDATE discovered SET selected=0, namespace='', wave=0, notes='', app=''")
+                self.conn.execute("UPDATE xvc_discovered SET selected=0")
             else:
                 self.conn.execute("DELETE FROM discovered")
+                self.conn.execute("DELETE FROM xvc_discovered")
 
     def note_in_ledger(self, event: str, message: str, **extra: Any) -> None:
         """A line in the ledger that is not a VM transition, e.g. a campaign reset."""
@@ -1313,6 +1415,200 @@ class Store:
         return out
 
     # ---------------------------------------------------------- events
+    # ------------------------------------------------------------ migrations (cross-vCenter)
+    def upsert_migration(self, src_vc: str, src_moref: str, vm_name: str, instance_uuid: str,
+                         src_folder: str = "") -> Tuple[Dict[str, Any], bool]:
+        """The migration record for a source VM, created as mig_pending when new. An existing
+        record keeps its state; its name/folder/uuid refresh only while it is still on the source
+        and not in flight. Returns (record, created)."""
+        row = self.conn.execute("SELECT * FROM migrations WHERE src_vc=? AND src_moref=?",
+                                (src_vc, src_moref)).fetchone()
+        now = _now()
+        if row is None:
+            cur = self.conn.execute(
+                "INSERT INTO migrations(src_vc, src_moref, instance_uuid, vm_name, src_folder, state, created_at, "
+                "updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                (src_vc, src_moref, instance_uuid or "", vm_name, src_folder, M_PENDING, now, now))
+            mig_id = cur.lastrowid
+            self._record_mig_transition(dict(self.get_migration(mig_id), state=None), M_PENDING, now,
+                                        message="planned")
+            self.conn.commit()
+            return self.get_migration(mig_id), True
+        if row["state"] in MIG_PLACEABLE_STATES:
+            self.conn.execute("UPDATE migrations SET vm_name=?, src_folder=?, instance_uuid=?, updated_at=? WHERE id=?",
+                              (vm_name, src_folder, instance_uuid or row["instance_uuid"], now, row["id"]))
+            self.conn.commit()
+        return self.get_migration(row["id"]), False
+
+    def set_mig_stage(self, mig_id: int, placement: Dict[str, Any], wave: int, namespace: str) -> bool:
+        """Staging: where it lands, which wave it moves in, which namespace it imports into. Only while it is
+        still on the source; False (and nothing changed) otherwise. An event, not a transition."""
+        rec = self.get_migration(mig_id)
+        if rec is None or rec["state"] not in MIG_PLACEABLE_STATES:
+            return False
+        self.conn.execute("UPDATE migrations SET placement_json=?, wave=?, namespace=?, updated_at=? WHERE id=?",
+                          (json.dumps(placement, sort_keys=True), int(wave), namespace, _now(), mig_id))
+        self.conn.commit()
+        return True
+
+    def set_mig_wave(self, ids: Sequence[int], wave: int) -> Tuple[int, List[str]]:
+        moved, refused = 0, []
+        for rec in self.query_migrations(ids=list(ids)):
+            if rec["state"] not in MIG_PLACEABLE_STATES:
+                refused.append("{} is {}".format(rec["vm_name"], rec["state"]))
+                continue
+            self.conn.execute("UPDATE migrations SET wave=? WHERE id=?", (int(wave), rec["id"]))
+            moved += 1
+        self.conn.commit()
+        if moved:
+            self.log_event("{} legacy VM(s) moved to wave {}".format(moved, wave))
+        return moved, refused
+
+    def mark_handed_off(self, mig_id: int, target_moref: str) -> None:
+        self.conn.execute("UPDATE migrations SET handed_off_at=?, target_moref=? WHERE id=?",
+                          (_now(), target_moref, mig_id))
+        self.conn.commit()
+
+    # legacy inventory (Discover / Select)
+    def upsert_xvc_discovered(self, src_vc: str, rows: Sequence[Dict[str, Any]]) -> Dict[str, int]:
+        """Replace the legacy inventory with a fresh read, keeping each VM's selection."""
+        keep = {r["moref"] for r in self.conn.execute(
+            "SELECT moref FROM xvc_discovered WHERE src_vc=? AND selected=1", (src_vc,))}
+        now = _now()
+        with self.conn:
+            self.conn.execute("DELETE FROM xvc_discovered")      # one legacy vCenter per workspace
+            for r in rows:
+                self.conn.execute(
+                    "INSERT INTO xvc_discovered(src_vc, moref, name, folder, cluster, power_state, cpu_count, memory_mb, "
+                    "tools_status, networks, disks_gb, instance_uuid, selected, discovered_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (src_vc, r["moref"], r.get("name", ""), r.get("folder", ""), r.get("cluster", ""),
+                     r.get("power_state", ""), int(r.get("cpu") or 0), int(r.get("memory_mb") or 0),
+                     r.get("tools", ""), ",".join(r.get("networks") or []), float(r.get("disks_gb") or 0),
+                     r.get("instance_uuid", ""), 1 if r["moref"] in keep else 0, now))
+        return {"vms": len(rows), "selected": len(keep & {r["moref"] for r in rows})}
+
+    def query_xvc_discovered(self, src_vc: Optional[str] = None, selected: Optional[bool] = None) -> List[Dict[str, Any]]:
+        sql, params, where = "SELECT * FROM xvc_discovered", [], []   # type: ignore[var-annotated]
+        if src_vc:
+            where.append("src_vc=?")
+            params.append(src_vc)
+        if selected is not None:
+            where.append("selected=?")
+            params.append(1 if selected else 0)
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        out = []
+        for r in self.conn.execute(sql + " ORDER BY name COLLATE NOCASE", params).fetchall():
+            d = dict(r)
+            d["networks"] = [n for n in (d.get("networks") or "").split(",") if n]
+            out.append(d)
+        return out
+
+    def set_xvc_selected(self, src_vc: str, morefs: Sequence[str], selected: bool) -> int:
+        cur = self.conn.executemany("UPDATE xvc_discovered SET selected=? WHERE src_vc=? AND moref=?",
+                                    [(1 if selected else 0, src_vc, m) for m in morefs])
+        self.conn.commit()
+        return cur.rowcount if cur.rowcount is not None else 0
+
+    def get_migration(self, mig_id: int) -> Optional[Dict[str, Any]]:
+        row = self.conn.execute("SELECT * FROM migrations WHERE id=?", (mig_id,)).fetchone()
+        return _mig_row(row) if row else None
+
+    def query_migrations(self, states: Optional[Sequence[str]] = None,
+                         ids: Optional[Sequence[int]] = None) -> List[Dict[str, Any]]:
+        sql, params = "SELECT * FROM migrations", []   # type: ignore[var-annotated]
+        where = []
+        if states:
+            where.append("state IN ({})".format(",".join("?" * len(states))))
+            params.extend(states)
+        if ids is not None:
+            if not ids:
+                return []
+            where.append("id IN ({})".format(",".join("?" * len(ids))))
+            params.extend(int(i) for i in ids)
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        return [_mig_row(r) for r in self.conn.execute(sql + " ORDER BY id", params).fetchall()]
+
+    def migration_counts(self) -> Dict[str, int]:
+        return {r["state"]: r["n"] for r in
+                self.conn.execute("SELECT state, COUNT(*) AS n FROM migrations GROUP BY state").fetchall()}
+
+    def set_mig_placement(self, mig_id: int, placement: Dict[str, Any]) -> None:
+        """Where a VM is to land. An event, not a transition; refused once the VM has left
+        (or is leaving) the source."""
+        rec = self.get_migration(mig_id)
+        if rec is None:
+            raise MigrationLocked("no migration record {}".format(mig_id))
+        if rec["state"] not in MIG_PLACEABLE_STATES:
+            raise MigrationLocked("{} is {}: its placement can no longer change".format(rec["vm_name"], rec["state"]))
+        self.conn.execute("UPDATE migrations SET placement_json=?, updated_at=? WHERE id=?",
+                          (json.dumps(placement, sort_keys=True), _now(), mig_id))
+        self.conn.commit()
+        self.log_event("{}: placement set to {}".format(rec["vm_name"], ", ".join(
+            "{}={}".format(k, v) for k, v in sorted(placement.items()) if v)), moref=rec["src_moref"])
+
+    def set_mig_state(self, mig_id: int, state: str, *, message: Optional[str] = None,
+                      task_moref: Optional[str] = None, target_vc: Optional[str] = None,
+                      target_moref: Optional[str] = None, plan: Optional[Dict[str, Any]] = None,
+                      post_check: Optional[Dict[str, Any]] = None, progress: Optional[int] = None,
+                      bump_attempts: bool = False) -> Dict[str, Any]:
+        """The single writer of a migration's state: the row, a mig_transitions row and a ledger
+        line ("track": "migrate") for every change of state. Never bypass it."""
+        if state not in MIG_STATES:
+            raise ValueError("unknown migration state {}".format(state))
+        before = self.get_migration(mig_id)
+        if before is None:
+            raise MigrationLocked("no migration record {}".format(mig_id))
+        now = _now()
+        sets, params = ["state=?", "updated_at=?"], [state, now]   # type: ignore[list-item]
+        for col, val in (("message", message), ("task_moref", task_moref), ("target_vc", target_vc),
+                         ("target_moref", target_moref), ("progress", progress)):
+            if val is not None:
+                sets.append("{}=?".format(col))
+                params.append(val)
+        if plan is not None:
+            sets.append("plan_json=?")
+            params.append(json.dumps(plan, sort_keys=True))
+        if post_check is not None:
+            sets.append("post_check_json=?")
+            params.append(json.dumps(post_check, sort_keys=True))
+        if bump_attempts:
+            sets.append("attempts=attempts+1")
+        if state == M_MIGRATING and before["state"] != M_MIGRATING:
+            sets.append("submitted_at=?")
+            params.append(now)
+        if state in MIG_ON_TARGET_STATES and not before.get("landed_at"):
+            sets.append("landed_at=?")
+            params.append(now)
+        params.append(mig_id)
+        self.conn.execute("UPDATE migrations SET {} WHERE id=?".format(", ".join(sets)), params)
+        if before["state"] != state:
+            after = self.get_migration(mig_id) or before
+            self._record_mig_transition(before, state, now, message=message, task=after["task_moref"],
+                                        target_moref=after["target_moref"], attempt=after["attempts"])
+        self.conn.commit()
+        return self.get_migration(mig_id) or before
+
+    def _record_mig_transition(self, before: Dict[str, Any], to_state: str, ts: str, *,
+                               message: Optional[str] = None, task: Optional[str] = None,
+                               target_moref: Optional[str] = None, attempt: Optional[int] = None) -> None:
+        entry = {"ts": ts, "mig_id": before["id"], "src_vc": before["src_vc"], "src_moref": before["src_moref"],
+                 "vm_name": before["vm_name"], "from_state": before.get("state"), "to_state": to_state,
+                 "task": task or None, "target_moref": target_moref or None, "message": message,
+                 "attempt": attempt if attempt is not None else before.get("attempts", 0), "actor": self.actor}
+        self.conn.execute(
+            "INSERT INTO mig_transitions(ts, mig_id, src_vc, src_moref, vm_name, from_state, to_state, task, "
+            "target_moref, message, attempt, actor) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (ts, entry["mig_id"], entry["src_vc"], entry["src_moref"], entry["vm_name"], entry["from_state"],
+             to_state, entry["task"], entry["target_moref"], message, entry["attempt"], self.actor))
+        self._append_ledger(dict(entry, track="migrate", moref=before["src_moref"], vcenter=before["src_vc"]))
+
+    def mig_history(self, mig_id: int) -> List[Dict[str, Any]]:
+        return [dict(r) for r in self.conn.execute(
+            "SELECT * FROM mig_transitions WHERE mig_id=? ORDER BY id", (mig_id,)).fetchall()]
+
     def log_event(
         self,
         message: str,

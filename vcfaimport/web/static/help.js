@@ -10,6 +10,16 @@ const LAB = (h) => ['lab', h];
 const RM = (h) => ['readme', h];
 const isAuto = () => !!(S.info && S.info.settings && S.info.settings.commit_action === 'Auto');
 const GLOSSARY = {
+  xvc_connect: { t: 'vMotion from another vCenter', d: 'A second source: VMs on a legacy vSphere 8.0 Update 1+ vCenter. Discover reads them, Select picks them, Map & Stage gives each a landing spot, portgroups and a wave, and Execute moves them with a cross-vCenter vMotion before their wave\'s precheck. Once moved and checked they join the import queue. The two vCenters do not need to share SSO; nothing moves until you press Move.', doc: RM('moving-vms-from-another-vcenter') },
+  xvc_thumbprint: { t: 'Certificate thumbprint', d: 'The legacy vCenter hands each VM to the VCF vCenter by its address and certificate. Pinning the thumbprint means a VM is never handed to a server that only claims to be your VCF vCenter. If the certificate changes, every move is held until you accept the new one.', doc: RM('moving-vms-from-another-vcenter') },
+  xvc_locator: { t: 'Hand-over account', d: 'The account on the VCF vCenter the legacy vCenter logs in with to hand the VM over. By default the VCF user above. Its password travels only in the move request, never to disk.', doc: RM('moving-vms-from-another-vcenter') },
+  xvc_pgmap: { t: 'Portgroup map for the move', d: 'Legacy portgroup → VCF distributed portgroup. Every network adapter changes portgroup during the move; an adapter on a portgroup with no entry holds its VM back. Saved as xvc-portgroup-map.csv next to the config, the file the CLI reads too.', doc: RM('moving-vms-from-another-vcenter') },
+  xvc_place: { t: 'Where a VM lands', d: 'Cluster, resource pool, VM folder, optionally a host (needed when the cluster has DRS off), and one datastore and storage policy for the VM home and every disk. The folder decides the namespace through the folder map, so pick a mapped folder.', doc: RM('moving-vms-from-another-vcenter') },
+  xvc_policy: { t: 'Storage policy for the move', d: 'Checked before the move: it must be one the destination folder\'s namespace offers, and compatible with the datastore. Checked again after: the landed VM\'s home and disks must carry it and read compliant. The same rule as the import gate, so a VM that moves cannot then be refused for its policy.', doc: RM('moving-vms-from-another-vcenter') },
+  xvc_move: { t: 'Precheck, move, verify', d: 'Precheck moves nothing. Move checks each VM again, asks vCenter\'s own relocate check, then moves it -- at most xvc_parallel at a time. After landing, datastores, adapters, identity, power and storage policy are read back. A failed move leaves the VM on the legacy vCenter; a move is never cancelled automatically.', tone: 'warn', doc: RM('moving-vms-from-another-vcenter') },
+  xvc_mode: { t: 'Move or clone', d: 'Move: the VM itself goes to the VCF vCenter and leaves the legacy one (live, if it is running). Clone: the original is shut down cleanly (VM Tools), copied to the VCF vCenter with the same MAC addresses, and kept powered off on the legacy vCenter as a fallback, with a note saying where its clone went. A clone costs downtime for the whole copy and the disk space twice until you retire the original; if the copy fails, the original is powered back on. The tool never deletes an original.', doc: RM('moving-vms-from-another-vcenter') },
+  xvc_parallel: { t: 'How many at once', d: 'Moves and clones in flight together (Settings: 1-8, default 4), and at most so many reading from one legacy ESXi host or writing to one VCF datastore (default 2 each). vCenter queues anything past its own limits, so too many mostly means waiting. Copies share the network and the arrays: more at once finishes a wave sooner until something saturates, then each copy -- and each clone\'s downtime -- just gets longer. Raise it while the measured per-copy rate holds.', doc: RM('moving-vms-from-another-vcenter') },
+  mig_state: { t: 'Move state', d: 'planned → moving → landed (verified, or checks failed). "Did not move" means it is still on the legacy vCenter and can be retried. A VM whose whereabouts cannot be confirmed stays "moving" until Reconcile looks it up on both vCenters.', doc: RM('moving-vms-from-another-vcenter') },
   commit_action: {
     t: () => 'commitAction: ' + (isAuto() ? 'Auto' : 'Wait'),
     d: () => (isAuto()
@@ -606,7 +616,8 @@ function helpStart() {
     <div class="card-b"><dl class="facts">
       <dt>Accepted by</dt><dd>${S.legal.record.name} <span class="muted">as console user ${S.legal.record.identity}</span></dd>
       <dt>When</dt><dd>${fmtTime(S.legal.record.accepted_at)}</dd>
-      <dt>Version</dt><dd class="mono small">${S.legal.record.version} · ${S.legal.record.sha256.slice(0, 16)}</dd>
+      <dt>Terms version</dt><dd class="mono small" title="The terms' own version and the SHA-256 of the text accepted; the tool is ${(S.info && S.info.version) || ''}">${S.legal.record.version} · ${S.legal.record.sha256.slice(0, 16)}
+        ${S.legal.record.tool_version ? html`<span class="muted">(accepted with vcfa-import ${S.legal.record.tool_version})</span>` : ''}</dd>
       <dt>Read them</dt><dd><a href="#/help?doc=disclaimer">Terms of use</a> · <a href="#/help?doc=license">Licence (Apache 2.0)</a> · <a href="#/help?doc=thirdparty">Third-party notices</a></dd>
     </dl></div></div>` : ''}`;
 }

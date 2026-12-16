@@ -7,6 +7,18 @@ versions are tagged on the commit where that milestone's work completed; checkin
 out an old tag still reports whatever `--version` said at that commit (the in-code
 version only starts moving with the 2.4.0 commit).
 
+## [2.5.0] - 2026-12-16
+### Added
+- A legacy vSphere 8.0U1+ vCenter as a second source inside the six stages: connect and read it on
+  Discover, select its VMs, give them a landing spot (destination namespace first), portgroups and a
+  wave on Map & Stage, move or clone them per wave on Execute, then import them like any other VM.
+- Clone mode (the default): the original is shut down, cold-copied with the same MACs and kept powered
+  off; failures power it back on. Concurrent moves with per-host and per-datastore limits, measured
+  throughput and wave estimates. A sixth stage, Validate.
+### Changed
+- Terms of use: version 2.5.0 (was 1.0), to match the tool. The text is otherwise unchanged; everyone
+  accepts again once.
+
 ## [2.4.0] - 2026-11-26
 ### Added
 - Block a shared subnet that hasn't been attached to its target namespace.

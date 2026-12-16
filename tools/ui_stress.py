@@ -172,7 +172,7 @@ const counts = async () => (await GET('/api/overview')).counts;
 
 const SCENARIOS = {
   async pages() {
-    for (const id of ['overview', 'discover', 'select', 'stage', 'waves', 'execute', 'queue', 'batches', 'triage', 'schedule', 'settings', 'help']) {
+    for (const id of ['overview', 'discover', 'select', 'stage', 'waves', 'execute', 'validate', 'queue', 'batches', 'triage', 'schedule', 'settings', 'help']) {
       const ok = await open(id);
       check('renders ' + id, ok);
       check('no error box on ' + id, !brokeView(), brokeView());
@@ -249,6 +249,109 @@ const SCENARIOS = {
     check('stage preview escapes names', noInjection());
   },
 
+  // A legacy vCenter as a second source, driven through the stages: Discover (connect, pin, read), Select (the
+  // legacy side), Map & Stage (landing spot + portgroups, then Stage), Execute (move), then the queue and Validate.
+  async migrate() {
+    const setSel = (el, label) => { const o = [...el.options].find((x) => x.textContent.startsWith(label));
+      if (!o) { H.notes.push('no option ' + label); return false; } el.value = o.value; el.dispatchEvent(new Event('change', { bubbles: true })); return true; };
+    await open('discover');
+    check('Discover offers a legacy vCenter', document.querySelector('#sec-legacy [data-act="xConnect"]'));
+    check('its address comes from the environment', document.querySelector('[data-k="source_server"]').value === HP.get('src'));
+    let known = await jobIds();
+    type('[data-k="thumbprint"]', HP.get('thumb'));
+    click('[data-act="xConnect"]');
+    check('connect job succeeds', ((await waitJob('migrate_connect', known)) || {}).status === 'succeeded');
+    check('Discover shows it connected', await waitFor(() => document.querySelector('[data-act="xInventory"]'), 15000));
+    known = await jobIds();
+    click('[data-act="xInventory"]');
+    check('the legacy VMs are read', ((await waitJob('migrate_inventory', known)) || {}).status === 'succeeded');
+    await open('select');
+    check('Select offers both sources', await waitFor(() => document.querySelector('[data-act="xSrc"][data-k="legacy"]'), 10000));
+    click('[data-act="xSrc"][data-k="legacy"]');
+    check('the legacy VMs are listed', await waitFor(() => document.querySelectorAll('[data-change="xSel"]').length === 6, 10000));
+    check('no markup injected', noInjection());
+    const all = document.querySelector('[data-change="xSelMany"]');
+    all.checked = true; all.dispatchEvent(new Event('change', { bubbles: true }));
+    check('six legacy VMs selected', await waitFor(async () => (await GET('/api/migrate')).inventory.selected === 6, 10000));
+    check('the tile, the header and the Next bar all say so', await waitFor(() =>
+      /6\s*selected of 6/.test(document.querySelector('.srcpick button.on').textContent.replace(/\s+/g, ' '))
+      && /6 of 6 selected/.test(document.querySelector('#view').textContent)
+      && document.querySelector('.flow-next [data-to="stage"]'), 5000));
+    check('the sidebar counts the legacy selection', await waitFor(() =>
+      /6 to move/.test(document.querySelector('#nav .flow-step[href="#/select"]').textContent), 8000),
+      document.querySelector('#nav .flow-step[href="#/select"]').textContent);
+    // untick one row: every count follows at once
+    const one = document.querySelector('[data-change="xSel"]');
+    one.checked = false; one.dispatchEvent(new Event('change', { bubbles: true }));
+    check('unticking one VM updates every count', await waitFor(() => /5 of 6 selected/.test(document.querySelector('#view').textContent)
+      && /5\s*selected of 6/.test(document.querySelector('.srcpick button.on').textContent.replace(/\s+/g, ' ')), 5000));
+    const back = document.querySelector('[data-change="xSel"]');
+    back.checked = true; back.dispatchEvent(new Event('change', { bubbles: true }));
+    await waitFor(async () => (await GET('/api/migrate')).inventory.selected === 6, 8000);
+    await open('stage');
+    check('Map & Stage shows the landing map', await waitFor(() => document.querySelector('#sec-landing'), 15000));
+    check('every selected legacy folder is listed, none typed by hand', document.querySelectorAll('#sec-landing [data-act="xlOwn"]').length === 3
+      && !document.querySelector('#sec-landing input[data-k="source_folder"]'));
+    // the default landing spot (first block); every folder inherits it. Each change re-renders: query fresh.
+    check('until a namespace is chosen, nothing else can be', document.querySelector('#sec-landing select[data-f="/"][data-k="cluster"]').disabled);
+    check('the preview says a namespace is missing', await waitFor(() => /without a destination namespace/.test(document.querySelector('#stage-preview').textContent), 5000));
+    for (const [k, lbl] of [['namespace', 'prod-web-ns1'], ['cluster', 'PROD-CL01'], ['vm_folder', 'Production/Web'], ['datastore', 'vsanDatastore'], ['policy', 'Gold']]) {
+      setSel(document.querySelector('#sec-landing select[data-f="/"][data-k="' + k + '"]'), lbl); await sleep(40);
+    }
+    check('the default names its namespace', /Imported into prod-web-ns1/.test(document.querySelector('#sec-landing').textContent));
+    click('#sec-landing [data-act="xlMode"][data-f="/"][data-k="clone"]');
+    check('clone mode can be chosen, and the preview says so', await waitFor(() => /clone/.test(document.querySelector('#stage-preview').textContent), 5000));
+    click('#sec-landing [data-act="xlMode"][data-f="/"][data-k="move"]');
+    await waitFor(() => !/\bclone\b/.test((document.querySelector('#stage-preview .tag.info') || {}).textContent || ''), 5000);
+    await open('select');
+    check('Select leads with the two sources as tiles', document.querySelectorAll('.srcpick button').length === 2
+      && document.querySelector('.srcpick button svg .mv') && document.querySelector('.srcpick button svg .led'));
+    await open('stage');
+    await waitFor(() => document.querySelector('#sec-landing'), 10000);
+    check('a datastore the cluster\'s hosts do not mount is not offered',
+      ![...document.querySelector('#sec-landing select[data-f="/"][data-k="datastore"]').options].some((o) => o.textContent.startsWith('DMZ-DS')));
+    click('#sec-landing [data-act="xlOwn"]');
+    check('a folder can get a spot of its own, starting from the default', await waitFor(() => document.querySelectorAll('#sec-landing select[data-k="cluster"]').length === 2, 3000));
+    click('#sec-landing [data-act="xlDel"]');
+    check('and go back to the default', await waitFor(() => document.querySelectorAll('#sec-landing select[data-k="cluster"]').length === 1, 3000));
+    const want = { 'Old-VLAN197': 'VLAN197-Prod', 'Old-VLAN200': 'VLAN200-DB' };
+    for (let i = 0; i < document.querySelectorAll('#sec-xpg input[data-k="source_portgroup"]').length; i++) {
+      // every change re-renders the page: query each row fresh
+      const inp = document.querySelectorAll('#sec-xpg input[data-k="source_portgroup"]')[i];
+      if (want[inp.value]) { setSel(document.querySelectorAll('#sec-xpg select[data-k="target_portgroup"]')[i], want[inp.value]); await sleep(40); }
+    }
+    await sleep(200);
+    check('both portgroups are mapped', await waitFor(() => S.view.xpg.filter((r) => r.target_portgroup).length === 2, 5000));
+    check('the legacy preview names a namespace for every VM', await waitFor(() => {
+      const l = (S.view.preview || {}).legacy; return l && l.records.length === 6 && l.records.every((r) => r.namespace === 'prod-web-ns1' && !r.problem);
+    }, 10000), JSON.stringify(((S.view.preview || {}).legacy || {}).problems));
+    click('[data-act="stage"]');
+    check('staging asks first', await waitFor(() => document.querySelector('#modal-root [data-m="yes"]'), 5000));
+    click('#modal-root [data-m="yes"]');
+    check('the result says the legacy VMs were staged', await waitFor(() => /Staged 6 legacy VMs to move/.test((document.querySelector('#modal-root h2') || {}).textContent || ''), 10000),
+      (document.querySelector('#modal-root') || {}).textContent);
+    check('and counts them, not the empty queue', /To move/.test(document.querySelector('#modal-root').textContent)
+      && !/Added/.test(document.querySelector('#modal-root').textContent));
+    check('the result leads on to Execute', /Go to Execute/.test((document.querySelector('#modal-root [data-m="yes"]') || {}).textContent || ''));
+    click('#modal-root [data-m="no"]');
+    check('six legacy VMs are staged with a landing spot', await waitFor(async () => {
+      const r = (await GET('/api/migrate')).records; return r.length === 6 && r.every((x) => x.placement.cluster === 'PROD-CL01' && x.wave >= 1);
+    }, 10000));
+    await open('waves');
+    check('Waves shows the VMs still to move', await waitFor(() => document.querySelector('[data-act="xMoveWave"]'), 10000));
+    await open('execute');
+    check('Execute has a move step', await waitFor(() => document.querySelector('#sec-move [data-act="xMove"]'), 15000));
+    known = await jobIds();
+    click('[data-act="xMove"]');
+    check('a move asks first', await waitFor(() => document.querySelector('#modal-root [data-m="yes"]'), 5000));
+    click('#modal-root [data-m="yes"]');
+    check('the move job finishes', !!(await waitJob('migrate_run', known)));
+    check('every VM moved and joined the import queue', await waitFor(async () => (await GET('/api/migrate')).records.every((r) => r.state === 'mig_verified' && r.handed_off_at), 20000));
+    check('they are pending in the queue', await waitFor(async () => (await GET('/api/vms')).vms.filter((x) => x.state === 'pending' && /^vm-91/.test(x.moref)).length === 6, 10000));
+    await open('validate');
+    check('Validate lists the post-move checks', await waitFor(() => document.querySelectorAll('#view .tag.ok').length >= 6, 10000));
+    check('no view broke', !brokeView());
+  },
   async discoverProfile() {
     await open('discover');
     // Each render rebuilds this section's markup, so every element is re-queried
@@ -445,8 +548,9 @@ const SCENARIOS = {
     }
     const rowsBefore = S.view.fr.length;
     click('[data-act="addRow"][data-m="f"]:not([data-key])');
-    await sleep(100);
     const i = rowsBefore;
+    // the page also loads the legacy vCenter's state: wait for the row rather than a fixed time
+    check('a new map row appears', await waitFor(() => document.querySelector('#f-' + i + '-folder'), 5000));
     type('#f-' + i + '-folder', 'Production');
     type('#f-' + i + '-namespace', 'zz-stress-ns');
     check('a new map row re-previews live', await waitFor(() => recs().some((r) => r.namespace === 'zz-stress-ns'), 8000), recs().map((r) => r.namespace).slice(0, 3));
@@ -985,17 +1089,17 @@ const SCENARIOS = {
   },
 
   async flow() {
-    // ---- the sidebar: five stages as a stepper, then two collapsible groups
+    // ---- the sidebar: six stages as a stepper, then two collapsible groups
     await open('discover');
     Object.keys(NAVG).forEach((k) => { delete NAVG[k]; });   // landing on Overview opened Monitor
     renderNav();
     const steps = [...document.querySelectorAll('#nav .flow-nav .flow-step')];
-    check('the sidebar leads with the five stages, in order', steps.map((a) => a.getAttribute('href')).join(' ') === '#/discover #/select #/stage #/waves #/execute',
+    check('the sidebar leads with the six stages, in order', steps.map((a) => a.getAttribute('href')).join(' ') === '#/discover #/select #/stage #/waves #/execute #/validate',
       steps.map((a) => a.getAttribute('href')).join(' '));
     check('each stage says where it stands', /VMs? found/.test(steps[0].textContent) && /selected/.test(steps[1].textContent) && /in the queue/.test(steps[2].textContent)
       && /waves?/.test(steps[3].querySelector('small').textContent), steps.map((a) => a.textContent.replace(/\s+/g, ' ').trim()).join(' | '));
     check('stages that are done carry a tick', document.querySelectorAll('#nav .flow-nav li.done').length >= 3);
-    check('the header says which step you are on', /step 1 of 5/.test(document.querySelector('#nav .flow-h').textContent));
+    check('the header says which step you are on', /step 1 of 6/.test(document.querySelector('#nav .flow-h').textContent));
     const grp = (g) => document.querySelector('#nav .nav-grp[data-g="' + g + '"]');
     const shown = (sel) => { const el = document.querySelector(sel); return !!(el && el.offsetParent); };
     check('Monitor and Admin start closed', !grp('monitor').classList.contains('open') && !grp('admin').classList.contains('open'));
@@ -1590,7 +1694,7 @@ POLICY_OK = {"storage_compliance": {"overall": "COMPLIANT"},
              "storage_policies": {"vm_home": "pol-gold-0001", "disks": {}}, "disk_ids": []}
 
 
-def build(tmp, vms, seed=True, hostile=True, scenario="import-flaky", commit_action=None, accept=True):
+def build(tmp, vms, seed=True, hostile=True, scenario="import-flaky", commit_action=None, accept=True, legacy=0):
     import demo
     # Two real VMs on a storage policy their namespace does not offer: held back from precheck with a reason
     # (the fake reads the same wrong policy on every discover, so another scenario's discover keeps them held).
@@ -1599,9 +1703,18 @@ def build(tmp, vms, seed=True, hostile=True, scenario="import-flaky", commit_act
     os.environ["FAKE_VC_NONCOMPLIANT_VMS"] = "app-004"
     # A snapshot, a serial port, a floppy and a huge disk: advisory readiness findings, none of which may hold a VM.
     os.environ["FAKE_VC_ODD_VMS"] = "app-008:snapshot,web-009:serial,db-010:floppy,svc-015:big"
-    vc_server, vc_port = fake_vcenter.serve(count=vms)
+    world = None
+    if legacy:
+        import fake_vim
+        world = fake_vim.World()
+    vc_server, vc_port = fake_vcenter.serve(count=vms, world=world)
     env = demo.setup(tmp, vc_port, scenario, batch_size=8 if vms < 1000 else 25)
     os.environ.update(env)
+    if legacy:
+        # a legacy vSphere 8 vCenter linked to the VCF fake; the migrate page reads its address and password from here
+        _lsrv, lport = fake_vcenter.serve(count=legacy, profile="legacy", world=world)
+        os.environ.update(VCFA_XVC_SOURCE="http://127.0.0.1:{}".format(lport), VCFA_XVC_SOURCE_USER=fake_vcenter.LEGACY_USER,
+                          VCFA_XVC_SOURCE_PASSWORD=fake_vcenter.LEGACY_PASSWORD, FAKE_VC_XVC_FAIL="", FAKE_VC_XVC_ODD="")
     cfg_path = tmp / "cfg.toml"
     cwd = os.getcwd()
     os.chdir(str(tmp))
@@ -1708,7 +1821,8 @@ def run_chrome(chrome, url, profile, size, budget):
 
 
 SCENARIOS = ["pages", "hostile", "discoverProfile", "select", "storage", "stage", "waves", "drawers", "execute",
-             "resilience", "token", "signin", "theme", "palette", "stream", "govern", "help", "flow", "reset", "terms"]
+             "resilience", "token", "signin", "theme", "palette", "stream", "govern", "help", "flow", "reset", "terms",
+             "migrate"]
 
 
 def main():
@@ -1743,7 +1857,7 @@ def main():
         if s in SCENARIOS:
             # govern turns on the two-person rule and reset wipes its campaign: each gets its
             # own workspace, so no other scenario sees it
-            plan.append((s, s if s in ("govern", "reset", "terms") else "main", s, "", (1440, 900)))
+            plan.append((s, s if s in ("govern", "reset", "terms", "migrate") else "main", s, "", (1440, 900)))
     if not args.only or "narrow" in (args.only or []):
         plan.append(("pages @ 390px", "main", "pages", "&narrow=1", (390, 844)))
     if not args.only or "terms" in (args.only or []):
@@ -1780,6 +1894,8 @@ def main():
                     app, vc = build(ws, 10, seed=False, hostile=False, accept=False)
                 elif kind == "reset":
                     app, vc = build(ws, args.vms, hostile=False, scenario="wait", commit_action="Wait")
+                elif kind == "migrate":
+                    app, vc = build(ws, 20, seed=False, hostile=False, legacy=6)
                 elif kind == "scale":
                     app, vc = build(ws, 1800, hostile=False, scenario="happy")
                 else:
@@ -1790,6 +1906,8 @@ def main():
             profile = base_tmp / "profiles" / re.sub(r"\W+", "-", label)
             if profile.exists():
                 shutil.rmtree(profile, ignore_errors=True)
+            if kind == "migrate":
+                extra += "&src={}&thumb={}".format(os.environ.get("VCFA_XVC_SOURCE", ""), fake_vcenter.THUMBPRINT["vcf"])
             query = "?s={}&t={}{}{}".format(scenario, TOKEN, extra, "&bad=1" if scenario == "token" else "")
             url = base + "/static/h_index.html" + query + "#/overview"
             t0 = time.time()
@@ -1819,6 +1937,9 @@ def main():
             vc.shutdown()
         os.environ.clear()
         os.environ.update(saved_env)
+        if not args.keep:
+            # each run leaves 150-450 MB of workspaces and Chrome profiles; /tmp is often a small tmpfs
+            shutil.rmtree(base_tmp, ignore_errors=True)
     print("\n{} scenario(s), {} failed, {:.0f}s".format(len(plan), failures, time.time() - started))
     return 1 if failures else 0
 

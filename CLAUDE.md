@@ -95,7 +95,7 @@ Read `README.md` for usage and `LAB-GUIDE.md` for the lab runbook.
   opens it. The "next stage" bar (`.flow-next`) is in the page flow; only an unsaved-changes bar may stick.
   `#/activity` stays as a redirect that opens the pane. Pane actions are prefixed `pane*` (`GLOBAL_ACT`) so a view's own
   `act` names can never shadow them.
-- **The five stages flow top to bottom.** Their pages are one column: numbered `flowSec`
+- **The six stages flow top to bottom** (Discover, Select, Map & Stage, Waves, Execute, Validate). Their pages are one column: numbered `flowSec`
   sections ending in a `flowNext` bar to the next stage (views.js); no side-by-side grids
   there. The sidebar is the `FLOW` stepper plus collapsible groups (`NAV` group markers,
   open state in `NAVG` / localStorage `vcfa-nav`); a closed group still shows alert badges.
@@ -179,6 +179,62 @@ Read `README.md` for usage and `LAB-GUIDE.md` for the lab runbook.
   blend modes, full-screen fixed layers, infinite decorative animations -- must be off in
   Lite and absent from the always-on baseline. Measure with `tools/ui_perf.py` before and
   after a visual change. `mount()` skips unchanged markup; keep renders deterministic.
+- **Cross-vCenter vMotion** (`xvc.py`, `vijson.py`, CLI `migrate`, `/api/migrate*` + `migrate_*` jobs; behaviour lives
+  in `xvc.py`, both front ends only parse and format). **A legacy vCenter is a second source inside the six stages**
+  (user, 2026-12-14): Discover connects and reads it (`xvc_discovered`), Select ticks its VMs (source switch),
+  Map & Stage gives them a landing spot (`xvc-landing-map.csv`, per legacy folder, **destination namespace first and
+  required** -- user, 2026-12-16: it must be known before a move, since the landing policy must be one it offers),
+  portgroups and -- through the ordinary Stage -- wave (`migrations.wave`); Execute moves them
+  per wave before precheck; `xvc.hand_off` then reads just the landed VMs on the VCF side (no reconcile), selects
+  and stages them into their wave; Validate shows post-move and post-import checks. No separate page. Moves VMs from a
+  legacy vSphere 8.0U1+ vCenter onto the VCF vCenter (`meta "vcenter"`, still the only one `discover`
+  reads) as Advanced Cross vCenter vMotion -- separate SSO domains, a ServiceLocator (target URL, instance
+  UUID, pinned SHA-1 thumbprint, an account on the target) on a `RelocateVM_Task` sent to the *source*.
+  Compute, storage and network always change. Rules:
+  - **Own tables, own writer.** `migrations` + `mig_transitions`, written only by `Store.set_mig_state`
+    (a transition row + a ledger line with `"track": "migrate"`). Never mixed into `vms`/`transitions`:
+    source morefs collide with VCF ones. `mig_migrating` is written *before* the relocate is submitted;
+    a placement is an event and is refused once a VM has left `mig_pending`/`mig_failed`.
+  - **A task error never decides an outcome.** After any error, cancel, lost task or crash, the VM is
+    looked for by instance UUID on both vCenters (`Migrator.locate`): source only = `mig_failed`, target
+    only = `mig_landed`, both / neither / no answer = stays `mig_migrating` for a person. Nothing is ever
+    submitted twice; only `mig_pending` is submitted (`migrate retry` puts a failed VM back).
+  - **Holds are records** (`eligibility.MIG_CAUSES`, `level` block|warn, `where: "migrate"`); unknown = block.
+    vCenter's own `CheckRelocate_Task` runs right before each submit; if it cannot run, the VM is held.
+  - **Storage before and after.** Before: the chosen policy must be one the destination namespace offers
+    (namespace = folder map applied to the destination folder; none = held, never guessed), judged by
+    the same `storage_policy_findings` the import gate uses, plus datastore mounted on the chosen hosts,
+    free space with headroom, and REST policy/datastore compatibility. After (`Migrator.post_check`): actual
+    datastores, NIC networks, instance UUID, power, policies and *live* compliance on the landed VM.
+    Compliance still OUT_OF_DATE/UNKNOWN after the retries = `mig_landed` (unverified), never failed.
+  - **Credentials by role.** Source: only the workspace's registered source (`xvc_source` meta,
+    `VCFA_XVC_SOURCE_*`), never `last_account()`. Target: as discover, re-checked against `meta "vcenter"`.
+    `discover`/`catalog` refuse the registered source (`service.refuse_xvc_source`). The ServiceLocator
+    password exists only in the relocate/check request body: never in state.db, ledger, logs, errors
+    (`vijson.redact`); `t_e2e_xvc_happy` greps the workdir for it.
+  - **Console:** source/target/locator passwords typed on Discover live in `WebApp._xvc_creds` (memory only) for
+    the later jobs; `migrate_run` and `migrate_reconcile` need `confirm: true` and take the WorkspaceLock; Stop on a run
+    stops new submits only. Holds from the last check/run are kept in meta `xvc_last_check` and dropped for a
+    record whose placement changes (never a stale verdict). `ui_stress --only migrate` drives the whole page.
+  - **Clone mode** (landing map `mode`, user 2026-12-16): the original's guest is shut down (VM Tools; never forced,
+    `xvc_shutdown_timeout_seconds`), cold-cloned with the same MACs and an extraConfig marker naming it
+    (`CLONE_MARKER`), the clone powered on only if the original ran, the original annotated and kept powered off.
+    Phases in `plan.phase` (shutdown/clone/poweron/done) drive reconcile. A clone is found by name in its landing
+    folder **and** its marker, never by name alone. Any failure before a complete clone powers the original back on
+    (if the tool shut it down) and names a partial clone for a person; the tool never deletes a VM. Validate lists
+    the kept originals.
+  - **Clone is the default mode** (user, 2026-12-16; `DEFAULT_MODE`): live vMotion from VDS 8.0 to VDS 9.0 failed in
+    their lab, and a cold clone hands no running port over. `vds_finding` is the one rule for switch versions, used
+    at Stage (versions cached: `xvc_source_switches` at inventory read, `switch_version` per catalog portgroup) and at
+    precheck (read live): older target switch = `mig_vds_downgrade` (block); powered-on + Move + versions differ =
+    `mig_vds_live` (warn). Unread versions say nothing -- it is advice, the vMotion's own check still runs.
+  - **Concurrency** (user, 2026-12-16): `xvc_parallel` 1-8 (default 4), `xvc_max_per_source_host` and
+    `xvc_max_per_datastore` (default 2), all workspace settings. `Migrator._next_ready` picks the first queued VM whose
+    legacy host (runtime read, cached; unread = no host limit) and target datastore are under their limits. Each landing
+    stores `copy_min`/`gb_per_min`/`downtime_min` in its plan (`_measure`, once); `xvc.wave_estimate` is advice only.
+  - **Hand-off is automatic and idempotent**: after a move (and after `verify`) every `mig_verified` VM without
+    `handed_off_at` is read on the VCF vCenter alone, selected with its staged namespace/wave and staged into the
+    queue; precheck and import are never started for it.
 - Help links point at heading slugs of README.md / LAB-GUIDE.md (GitHub rule). Renaming a
   heading breaks them; `t_help_doc_anchors` and ui_stress `help` catch it. The guides ship
   inside the .pyz/.exe as `vcfaimport/web/docs/` (tools/build.py); new UI terms get a
@@ -208,12 +264,15 @@ Read `README.md` for usage and `LAB-GUIDE.md` for the lab runbook.
 | `vcfaimport/settings.py` | workspace settings overlay: `FIELDS` with ranges, `apply`, `update`, `describe` |
 | `vcfaimport/notify.py` | Teams / Slack / webhook / email channels, `EVENTS`, retrying delivery |
 | `vcfaimport/verify.py` | post-import checks: power, Tools, IP kept, ping, TCP ports |
+| `vcfaimport/vijson.py` | minimal VI/JSON (vim25 over JSON, vCenter 8.0U1+) client: login, property reads, methods, tasks, FindByUuid, faults, redaction, thumbprints |
+| `vcfaimport/xvc.py` | cross-vCenter vMotion: connect + pin, target catalog, placement, portgroup map, prechecks, `Migrator` (run, reconcile, post-check), status |
 | `vcfaimport/web/static/` | the UI: `core.js` (templating, shell, job-log polling, shared actions), `fx.js` (theme engine, aurora, Migration Stream, palette, studio), `skins.js` (icon sets of the design-language skins), `views.js` (pages, and the Activity pane: Log + Timeline tabs), `gov.js` (Change control, Settings, badges, saved views), `help.js` (glossary + `?` tooltips, welcome tour, offline Markdown viewer for the guides), `app.css` (token design system) |
 | `tools/web_demo.py` | the console against the fakes: `--keep ./webdemo` |
 | `tools/ui_perf.py` | rendering cost in software compositing (a GPU-less jump box): traces Full vs Lite |
 | `tools/ui_stress.py` | browser stress: injects a harness into the real UI, headless Chrome/Edge (`govern` runs in its own workspace) |
 | `tools/fake_kubectl.py` | simulated kubectl + operator (emits the real condition vocabulary) |
-| `tools/fake_vcenter.py` | simulated vCenter REST API |
+| `tools/fake_vcenter.py` | simulated vCenter REST API; per-server inventory, profiles `vcf` (default) and `legacy` (vSphere 8, no WCP), target catalog endpoints |
+| `tools/fake_vim.py` | the VI/JSON half of the fake: a `World` links a legacy and a VCF fake so a relocate moves the VM; strict spec checks; fault injection (`FAKE_VC_XVC_FAIL`, `FAKE_VC_XVC_ODD`) |
 | `tools/demo.py` | full offline campaign; `--keep ./rehearsal` |
 | `tools/build.py` | builds `dist/vcfa-import.pyz` (+ `.exe` on Windows with PyInstaller, icon from `make_icons`) |
 | `tools/make_icons.py` | the app icon: one 64-unit geometry -> `static/appicon.svg`, `favicon.svg`, the exe's `.ico` |
@@ -303,6 +362,36 @@ CI (`.github/workflows/build-linux.yml`) builds on Ubuntu 22.04 / Python 3.12, t
   target VM resource name field. `status.py` tries several spellings; confirm when seen.
 - A wedged `systemd-resolved` on a Supervisor CP node showed up as
   `lookup <vcenter> on 127.0.0.53:53: i/o timeout` in the condition message.
+
+## Cross-vCenter facts to confirm (nothing below has been seen on a real vCenter yet)
+
+Phase 1 was built with no lab: `tools/fake_vim.py` models each of these as an assumption. Confirm each on
+the lab (8.0U1+ source, VCF 9 target, separate SSO), fix the fake where reality differs, add a test.
+1. VI/JSON path `/sdk/vim25/8.0.1.0/<Type>/<moId>/<prop|Method>` is accepted by both vCenters.
+2. `SessionManager.Login` returns the session id in the `vmware-api-session-id` response header.
+3. A property GET returns the bare value; a moref is `{"_typeName": "ManagedObjectReference", "type", "value"}`;
+   a fault is a non-2xx answer whose body is the fault object (`_typeName`, `faultMessage`).
+4. A NIC device read from `config.hardware.device` can be posted back in a `deviceChange` edit with only
+   its `backing` replaced (`VirtualEthernetCardDistributedVirtualPortBackingInfo{port{switchUuid, portgroupKey}}`).
+5. `ServiceLocator.sslThumbprint` takes the SHA-1 colon form (or does it want SHA-256?).
+6. `CheckRelocate_Task` on an 8.x source honours `spec.service` (cross-vCenter) and its result is
+   `[CheckResult{error[], warning[]}]`.
+7. A REST storage policy id equals the vim `profileId` the relocate spec takes.
+8. A move that fails before switchover leaves the VM registered (and running) on the source.
+9. Instance UUID and MACs survive the move, and `FindByUuid(instanceUuid=true)` finds the VM on the
+   target as soon as the task succeeds.
+10. `GET /api/vcenter/vm/{vm}` carries `identity.instance_uuid`.
+11. `POST /api/vcenter/storage/policies/{policy}?action=check-compatibility` exists with that body/answer.
+12. `pool` is required and `host` optional when the destination cluster has DRS on.
+13. How long SPBM compliance reads OUT_OF_DATE/UNKNOWN after a move (sets `xvc_compliance_retries`).
+14. Whether a VM moved this way passes the Mobility Operator's import precheck like a native one.
+15. `recentTask` lists finished tasks too (the tool reads each task's state before calling a VM busy).
+16. Clone mode: `CloneVM_Task(folder, name, spec)` across vCenters takes `spec.location.service` like a relocate, and
+    `folder` is the *target* folder; `CheckClone_Task` honours it too.
+17. A clone may keep its original's MACs (`addressType: manual`, same `macAddress`) even outside the manual-MAC
+    range 00:50:56:00-3F -- vCenter may refuse generated-range MACs as manual ones.
+18. `ShutdownGuest` returns at once and the guest powers off later; `extraConfig` set in the clone spec survives
+    onto the clone (`vcfa.xvc.source`, how a clone is found again after a crash).
 
 ## Lab environment (fill in)
 
