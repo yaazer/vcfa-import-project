@@ -132,10 +132,11 @@ MIG_CAUSES: Dict[str, Dict[str, str]] = {
     "mig_pg_no_subnet": _mig("Target portgroup not in the network map", "The VCF portgroup this VM moves to has no "
                              "entry in the network map, so staging will not know its subnet after the move.",
                              "Add the target portgroup to the network map (Map & Stage).", "warn"),
-    "mig_no_namespace": _mig("Destination folder has no namespace", "The folder map gives no namespace for the "
-                             "destination folder, so there is nothing to check the storage policy against. The "
-                             "tool never guesses one.", "Map the destination folder to a namespace, or land the VM "
-                             "in a folder that is mapped."),
+    "mig_no_namespace": _mig("No destination namespace", "Nothing says which VCF Automation namespace this VM is to be "
+                             "imported into. It is chosen before the move, because the storage policy it lands on must "
+                             "be one that namespace offers. The tool never guesses one.",
+                             "On Map & Stage, under 'Where the legacy VMs land', choose its destination namespace, then "
+                             "Stage again."),
     "mig_ns_policy_unread": _mig("Namespace's storage policies unknown", "The tool could not read which storage "
                                  "policies the destination namespace offers.",
                                  "Check the namespace name in the folder map; run `catalog` to re-read namespaces."),

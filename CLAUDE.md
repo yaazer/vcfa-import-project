@@ -95,7 +95,7 @@ Read `README.md` for usage and `LAB-GUIDE.md` for the lab runbook.
   opens it. The "next stage" bar (`.flow-next`) is in the page flow; only an unsaved-changes bar may stick.
   `#/activity` stays as a redirect that opens the pane. Pane actions are prefixed `pane*` (`GLOBAL_ACT`) so a view's own
   `act` names can never shadow them.
-- **The five stages flow top to bottom.** Their pages are one column: numbered `flowSec`
+- **The six stages flow top to bottom** (Discover, Select, Map & Stage, Waves, Execute, Validate). Their pages are one column: numbered `flowSec`
   sections ending in a `flowNext` bar to the next stage (views.js); no side-by-side grids
   there. The sidebar is the `FLOW` stepper plus collapsible groups (`NAV` group markers,
   open state in `NAVG` / localStorage `vcfa-nav`); a closed group still shows alert badges.
@@ -179,8 +179,14 @@ Read `README.md` for usage and `LAB-GUIDE.md` for the lab runbook.
   blend modes, full-screen fixed layers, infinite decorative animations -- must be off in
   Lite and absent from the always-on baseline. Measure with `tools/ui_perf.py` before and
   after a visual change. `mount()` skips unchanged markup; keep renders deterministic.
-- **Cross-vCenter vMotion** (`xvc.py`, `vijson.py`, CLI `migrate`, console page `migrate` under "Before import",
-  `/api/migrate*` + `migrate_*` jobs; behaviour lives in `xvc.py`, both front ends only parse and format): moves VMs from a
+- **Cross-vCenter vMotion** (`xvc.py`, `vijson.py`, CLI `migrate`, `/api/migrate*` + `migrate_*` jobs; behaviour lives
+  in `xvc.py`, both front ends only parse and format). **A legacy vCenter is a second source inside the six stages**
+  (user, 2026-12-14): Discover connects and reads it (`xvc_discovered`), Select ticks its VMs (source switch),
+  Map & Stage gives them a landing spot (`xvc-landing-map.csv`, per legacy folder, **destination namespace first and
+  required** -- user, 2026-12-16: it must be known before a move, since the landing policy must be one it offers),
+  portgroups and -- through the ordinary Stage -- wave (`migrations.wave`); Execute moves them
+  per wave before precheck; `xvc.hand_off` then reads just the landed VMs on the VCF side (no reconcile), selects
+  and stages them into their wave; Validate shows post-move and post-import checks. No separate page. Moves VMs from a
   legacy vSphere 8.0U1+ vCenter onto the VCF vCenter (`meta "vcenter"`, still the only one `discover`
   reads) as Advanced Cross vCenter vMotion -- separate SSO domains, a ServiceLocator (target URL, instance
   UUID, pinned SHA-1 thumbprint, an account on the target) on a `RelocateVM_Task` sent to the *source*.
@@ -206,12 +212,13 @@ Read `README.md` for usage and `LAB-GUIDE.md` for the lab runbook.
     `discover`/`catalog` refuse the registered source (`service.refuse_xvc_source`). The ServiceLocator
     password exists only in the relocate/check request body: never in state.db, ledger, logs, errors
     (`vijson.redact`); `t_e2e_xvc_happy` greps the workdir for it.
-  - **Console:** source/target/locator passwords typed on the page live in `WebApp._xvc_creds` (memory only) for
+  - **Console:** source/target/locator passwords typed on Discover live in `WebApp._xvc_creds` (memory only) for
     the later jobs; `migrate_run` and `migrate_reconcile` need `confirm: true` and take the WorkspaceLock; Stop on a run
     stops new submits only. Holds from the last check/run are kept in meta `xvc_last_check` and dropped for a
     record whose placement changes (never a stale verdict). `ui_stress --only migrate` drives the whole page.
-  - **Hand-off is the ordinary pipeline** (Phase 1): `discover` on the VCF vCenter picks landed VMs up under
-    their new morefs (`facts.instance_uuid` links them); select, stage, precheck, import as always.
+  - **Hand-off is automatic and idempotent**: after a move (and after `verify`) every `mig_verified` VM without
+    `handed_off_at` is read on the VCF vCenter alone, selected with its staged namespace/wave and staged into the
+    queue; precheck and import are never started for it.
 - Help links point at heading slugs of README.md / LAB-GUIDE.md (GitHub rule). Renaming a
   heading breaks them; `t_help_doc_anchors` and ui_stress `help` catch it. The guides ship
   inside the .pyz/.exe as `vcfaimport/web/docs/` (tools/build.py); new UI terms get a

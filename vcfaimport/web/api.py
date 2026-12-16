@@ -159,6 +159,7 @@ class WebApp:
         self.tag_map_path = str(Path(tag_map).expanduser() if tag_map else base / "tag-map.csv")
         from .. import xvc as _xvc
         self.pg_map_path = str(Path(self.folder_map_path).parent / _xvc.PG_MAP_NAME)   # beside the other maps
+        self.landing_map_path = str(Path(self.folder_map_path).parent / _xvc.LANDING_MAP_NAME)
         # cross-vCenter credentials typed on the migrate page: memory only, gone when the console stops
         self._xvc_creds: Dict[str, Any] = {}
         self.verbose = verbose
@@ -455,7 +456,15 @@ class WebApp:
             "coverage": coverage,
         }
 
+    def _maps_changed(self, what: str) -> None:
+        """A map the move checks read changed: their saved results no longer describe the VMs."""
+        from .. import xvc
+        with self.lock:
+            xvc.clear_holds(self.store, why="{} changed".format(what))
+
     def _save_maps(self, body: Dict[str, Any]) -> None:
+        if any(body.get(k) is not None for k in ("folder_rows", "network_rows", "tag_rows")):
+            self._maps_changed("the maps")
         if body.get("folder_rows") is not None:
             rows = body["folder_rows"]
             folder_map_from_rows(rows)       # validates; raises SelectionError
@@ -505,6 +514,20 @@ class WebApp:
         coverage["stale"] = stale
         return selected, result, coverage
 
+    def _stage_legacy(self, body: Dict[str, Any], wave_choice: Dict[str, Any], dry_run: bool) -> Dict[str, Any]:
+        """The legacy VMs selected to move, staged with the same folder map and wave choice as the rest."""
+        from .. import xvc
+        rows = body.get("landing_rows")
+        landing = xvc.landing_from_rows(rows if rows is not None else xvc.read_landing_rows(self.landing_map_path))
+        wave = wave_choice.get("wave") if wave_choice.get("mode") not in (None, "maps") else None
+        folder_rows = body.get("folder_rows") if body.get("folder_rows") is not None else self._map_rows()[0]
+        pg_rows = body.get("pg_rows")
+        pg = xvc.pg_map_from_rows(pg_rows if pg_rows is not None else xvc.read_pg_map_rows(self.pg_map_path),
+                                  where=self.pg_map_path)
+        with self.lock:
+            return xvc.stage_legacy(self.store, landing, folder_map_from_rows(folder_rows), wave=wave, dry_run=dry_run,
+                                    pg_map=pg)
+
     def stage_preview(self, q, body) -> Dict[str, Any]:
         selected, result, coverage = self._stage_result(body)
         folder_of = {r["moref"]: r["folder"] for r in selected}
@@ -533,6 +556,7 @@ class WebApp:
         return {
             "selected": len(selected),
             "records": records,
+            "legacy": self._stage_legacy(body, result.wave_choice, dry_run=True),
             "problems": result.problems,
             "unmapped_folders": result.unmapped_folders,
             "unmapped_networks": result.unmapped_networks,
@@ -548,14 +572,20 @@ class WebApp:
     def stage_commit(self, q, body) -> Dict[str, Any]:
         if body.get("save_maps"):
             self._save_maps(body)
+        if body.get("save_maps") and body.get("landing_rows") is not None:
+            from .. import xvc
+            xvc.write_landing_map(self.landing_map_path, body["landing_rows"])
         selected, result, _coverage = self._stage_result(body)
-        if not selected:
+        legacy = self._stage_legacy(body, result.wave_choice, dry_run=True)
+        if not selected and not legacy["records"]:
             raise ApiError(400, "no VMs are selected")
-        if not result.records:
+        if selected and not result.records and not legacy["records"]:
             raise ApiError(400, "nothing could be staged: {}".format(
                 "; ".join(result.problems[:3]) or "no records"))
+        legacy = self._stage_legacy(body, result.wave_choice, dry_run=False)
         with self.lock:
-            summary = self.store.sync_inventory(result.records)
+            summary = self.store.sync_inventory(result.records) if result.records else \
+                {"added": 0, "updated": 0, "unchanged": 0, "locked": 0, "conflicts": []}
             wc = result.wave_choice
             moved = service.apply_wave_moves(self.store, self.cfg, wc)
             self.store.log_event("staged {} VM(s) from the web console ({} added, {} updated); {}"
@@ -563,6 +593,8 @@ class WebApp:
                                          "waves as the maps say" if wc["mode"] == "maps" else
                                          "new VMs into wave {}".format(wc["wave"])))
         summary["staged"] = len(result.records)
+        summary["legacy_staged"] = legacy["staged"]
+        summary["legacy_problems"] = legacy["problems"]
         summary["problems"] = result.problems
         summary["app_moves"] = result.app_moves
         summary["ns_conflicts"] = result.ns_conflicts
@@ -883,7 +915,7 @@ class WebApp:
     def migrate_overview(self, q, body) -> Dict[str, Any]:
         from .. import xvc
         with self.lock:
-            out = xvc.overview(self.store, self.pg_map_path)
+            out = xvc.overview(self.store, self.pg_map_path, self.landing_map_path)
         src = out.get("source") or {}
         mem = self._xvc_creds
         out["creds"] = {"source_in_memory": bool(mem.get("source")), "target_in_memory": bool(mem.get("target")),
@@ -906,6 +938,11 @@ class WebApp:
             got = vijson.cert_thumbprints(server)
         except OSError as exc:
             raise ApiError(400, "could not read the certificate of {}: {}".format(server, exc)) from None
+        if not got and os.environ.get("VCFA_DEMO_THUMBPRINT"):
+            # tools/web_demo.py: a simulated vCenter on plain HTTP has no certificate; the demo says which
+            # thumbprint it pins so the page works as with a real one. Never consulted for an https server.
+            return {"server": server, "sha1": os.environ["VCFA_DEMO_THUMBPRINT"], "sha256": "", "plain_http": True,
+                    "demo": True}
         return {"server": server, "sha1": got.get("sha1", ""), "sha256": got.get("sha256", ""),
                 "plain_http": not got}
 
@@ -913,17 +950,32 @@ class WebApp:
         from .. import xvc
         rows = body.get("rows")
         n = xvc.write_pg_map(self.pg_map_path, rows if rows is not None else [])
+        self._maps_changed("the portgroup map")
         return {"saved": n, "path": self.pg_map_path}
 
-    def migrate_plan_add(self, q, body) -> Dict[str, Any]:
+    def migrate_select(self, q, body) -> Dict[str, Any]:
+        """Select: tick or untick legacy VMs to move (by moref or folder)."""
         from .. import xvc
-        try:
-            with self.lock:
-                return xvc.add_to_plan(self.store, folders=_str_list(body.get("folders")),
-                                       names=_str_list(body.get("names")), morefs=_str_list(body.get("morefs")),
-                                       log=lambda m: None)
-        except xvc.XvcError as exc:
-            raise ApiError(400, str(exc)) from None
+        with self.lock:
+            return xvc.select_legacy(self.store, folders=_str_list(body.get("folders")),
+                                     names=_str_list(body.get("names")), morefs=_str_list(body.get("morefs")),
+                                     selected=body.get("selected") is not False, log=lambda m: None)
+
+    def migrate_landing_put(self, q, body) -> Dict[str, Any]:
+        from .. import xvc
+        rows = body.get("rows")
+        n = xvc.write_landing_map(self.landing_map_path, rows if rows is not None else [])
+        self._maps_changed("the landing map")
+        return {"saved": n, "path": self.landing_map_path}
+
+    def migrate_wave(self, q, body) -> Dict[str, Any]:
+        recs = self._mig_records(body)
+        wave = _int(body.get("wave"), minimum=1)
+        if wave is None:
+            raise ApiError(400, "wave is required")
+        with self.lock:
+            moved, refused = self.store.set_mig_wave([r["id"] for r in recs], wave)
+        return {"moved": moved, "refused": refused}
 
     def _mig_records(self, body: Dict[str, Any]) -> List[Dict[str, Any]]:
         ids = body.get("ids")
@@ -1095,10 +1147,12 @@ class WebApp:
         from .. import xvc
         creds = self._xvc_creds_for(body)
         ids = body.get("ids") or None
+        wave = _int(body.get("wave"), minimum=1)
 
         def run(job: Job) -> Dict[str, Any]:
             with self._job_workspace(job) as ws:
-                recs = ws.store.query_migrations(states=[st.M_PENDING], ids=ids)
+                recs = [r for r in ws.store.query_migrations(states=[st.M_PENDING], ids=ids)
+                        if wave is None or int(r.get("wave") or 0) == wave]
                 if not recs:
                     job.log("no pending migration to check")
                     return {"checked": 0, "ready": 0}
@@ -1116,6 +1170,7 @@ class WebApp:
         if not dry:
             _require_confirm(body)
         ids = body.get("ids") or None
+        wave = _int(body.get("wave"), minimum=1)
         limit = _int(body.get("limit"), default=0, minimum=0)
 
         def run(job: Job) -> Dict[str, Any]:
@@ -1124,11 +1179,14 @@ class WebApp:
                 lock.__enter__()
             try:
                 with self._job_workspace(job) as ws:
-                    recs = ws.store.query_migrations(states=[st.M_PENDING], ids=ids)
+                    recs = [r for r in ws.store.query_migrations(states=[st.M_PENDING], ids=ids)
+                            if wave is None or int(r.get("wave") or 0) == wave]
                     with self._xvc_migrator(ws, creds, job.log) as mig:
                         # Stop: submit nothing new, follow the moves already running to the end
                         job.on_stop(lambda: setattr(mig, "stopping", True))
                         summary = mig.run(recs, limit=limit, dry_run=dry)
+                        if not dry and summary["verified"]:
+                            self._hand_off(ws, mig, job)
             finally:
                 if lock:
                     lock.__exit__(None, None, None)
@@ -1136,8 +1194,18 @@ class WebApp:
                     "{post_failed}, did not move {failed}, held back {held}, unconfirmed {unknown}".format(**summary))
             bad = summary["failed"] or summary["post_failed"] or summary["unknown"]
             return dict(summary, status=WARNING if bad or summary["held"] else None)
-        return self._start("migrate_run", "Dry run: cross-vCenter moves" if dry else "Move VMs between vCenters",
-                           {"ids": ids, "dry_run": dry, "limit": limit}, run)
+        what = "wave {}".format(wave) if wave else "VMs"
+        return self._start("migrate_run", ("Dry run: move " if dry else "Move ") + what + " from the legacy vCenter",
+                           {"ids": ids, "wave": wave, "dry_run": dry, "limit": limit}, run)
+
+    def _hand_off(self, ws: Any, mig: Any, job: Job) -> None:
+        """Verified VMs join the import queue in their wave (xvc.hand_off), with the console's own maps."""
+        from .. import xvc
+        from ..discovery import load_folder_map, load_network_map
+        fm = load_folder_map(self.folder_map_path) if Path(self.folder_map_path).is_file() else {}
+        nm = load_network_map(self.network_map_path) if Path(self.network_map_path).is_file() else None
+        out = xvc.hand_off(ws.store, ws.cfg, mig.trest, folder_map=fm, network_map=nm, log=job.log)
+        job.log("{} moved VM(s) joined the import queue".format(out["handed_off"]))
 
     def _job_migrate_reconcile(self, body: Dict[str, Any]) -> Job:
         creds = self._xvc_creds_for(body)
@@ -1161,6 +1229,7 @@ class WebApp:
                 with self._xvc_migrator(ws, creds, job.log) as mig:
                     for r in recs:
                         mig.post_check(r)
+                    self._hand_off(ws, mig, job)
                     return dict(mig.summary, checked=len(recs))
         return self._start("migrate_verify", "Verify VMs landed on the VCF vCenter", {"ids": ids}, run)
 
@@ -2213,7 +2282,9 @@ ROUTES: List[Tuple[str, "re.Pattern[str]", str]] = [
         ("GET", r"/api/migrate", "migrate_overview"),
         ("POST", r"/api/migrate/thumbprint", "migrate_thumbprint"),
         ("PUT", r"/api/migrate/pgmap", "migrate_pgmap_put"),
-        ("POST", r"/api/migrate/plan", "migrate_plan_add"),
+        ("POST", r"/api/migrate/select", "migrate_select"),
+        ("PUT", r"/api/migrate/landing", "migrate_landing_put"),
+        ("POST", r"/api/migrate/wave", "migrate_wave"),
         ("POST", r"/api/migrate/place", "migrate_place"),
         ("POST", r"/api/migrate/skip", "migrate_skip"),
         ("POST", r"/api/migrate/retry", "migrate_retry"),

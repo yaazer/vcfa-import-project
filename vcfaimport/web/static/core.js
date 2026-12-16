@@ -865,7 +865,7 @@ function batchDrawer(ns, name) {
 }
 
 // ---------------------------------------------------------------- shell
-// The sidebar: the five stages as a vertical stepper, then two collapsible groups
+// The sidebar: the six stages as a vertical stepper, then two collapsible groups
 // for everything else. A group opens by itself when you land on one of its pages.
 const NAV = [
   { group: 'flow', label: 'Migration' },
@@ -874,8 +874,7 @@ const NAV = [
   { id: 'stage', label: 'Map & Stage', icon: 'stage', step: 3 },
   { id: 'waves', label: 'Waves', icon: 'waves', step: 4 },
   { id: 'execute', label: 'Execute', icon: 'execute', step: 5 },
-  { group: 'xvc', label: 'Before import' },
-  { id: 'migrate', label: 'vMotion from vCenter', icon: 'right' },
+  { id: 'validate', label: 'Validate', icon: 'check', step: 6 },
   { group: 'monitor', label: 'Monitor' },
   { id: 'overview', label: 'Overview', icon: 'overview' },
   { id: 'queue', label: 'Import queue', icon: 'queue' },
@@ -893,7 +892,7 @@ function navBadgeData(id, p) {
   if (!p) return null;
   switch (id) {
     case 'queue': return p.total ? [n(p.total), ''] : null;
-    case 'migrate': { const m = p.migrations || {}; return m.moving ? [n(m.moving), 'busy'] : m.failed ? [n(m.failed), 'bad'] : m.total ? [n(m.total), ''] : null; }
+    case 'validate': { const m = p.migrations || {}; return m.failed ? [n(m.failed), 'bad'] : null; }
     case 'execute': return p.in_flight ? [n(p.in_flight), 'busy'] : (p.awaiting_commit ? [n(p.awaiting_commit), 'warn'] : null);
     case 'batches': return p.live_batches ? [n(p.live_batches), 'busy'] : null;
     case 'triage': return p.failed ? [n(p.failed), 'bad'] : null;
@@ -909,8 +908,10 @@ function navBadge(id, p) {
 function stepDone(id, p) {
   if (!p) return false;
   const c = p.counts || {};
-  return { discover: p.discovered.total > 0, select: p.discovered.selected > 0, stage: p.total > 0,
-    waves: p.total > 0 && (c.pending || 0) < p.total, execute: p.total > 0 && (c.committed || 0) === p.total }[id] || false;
+  const m = p.migrations || {};
+  return { discover: p.discovered.total > 0, select: p.discovered.selected > 0 || m.total > 0, stage: p.total > 0 || m.total > 0,
+    waves: p.total > 0 && (c.pending || 0) < p.total, execute: p.total > 0 && (c.committed || 0) === p.total,
+    validate: p.total > 0 && (c.committed || 0) === p.total && !m.failed }[id] || false;
 }
 // One line under each stage in the stepper: where that stage stands.
 function stepStatus(id, p) {
@@ -921,7 +922,8 @@ function stepStatus(id, p) {
     case 'select': return d.selected ? n(d.selected) + ' selected' : 'Choose what to import';
     case 'stage': return p.total ? n(p.total) + ' in the queue' : 'Namespaces and subnets';
     case 'waves': return p.waves ? plural(p.waves, 'wave') : 'Order the queue';
-    case 'execute': return p.in_flight ? n(p.in_flight) + ' in flight' : c.committed ? n(c.committed) + ' of ' + n(p.total) + ' committed' : 'Precheck, import, commit';
+    case 'execute': { const m = p.migrations || {}; return m.moving ? n(m.moving) + ' moving from legacy' : p.in_flight ? n(p.in_flight) + ' in flight' : c.committed ? n(c.committed) + ' of ' + n(p.total) + ' committed' : 'Move, precheck, import'; }
+    case 'validate': { const m = p.migrations || {}; return m.failed ? n(m.failed) + ' need attention' : 'After the move and the import'; }
     default: return '';
   }
 }

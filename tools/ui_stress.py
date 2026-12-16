@@ -172,7 +172,7 @@ const counts = async () => (await GET('/api/overview')).counts;
 
 const SCENARIOS = {
   async pages() {
-    for (const id of ['overview', 'discover', 'select', 'stage', 'waves', 'execute', 'migrate', 'queue', 'batches', 'triage', 'schedule', 'settings', 'help']) {
+    for (const id of ['overview', 'discover', 'select', 'stage', 'waves', 'execute', 'validate', 'queue', 'batches', 'triage', 'schedule', 'settings', 'help']) {
       const ok = await open(id);
       check('renders ' + id, ok);
       check('no error box on ' + id, !brokeView(), brokeView());
@@ -249,57 +249,80 @@ const SCENARIOS = {
     check('stage preview escapes names', noInjection());
   },
 
-  // Cross-vCenter vMotion, driven through the page from an empty workspace to verified moves: connect (pinning
-  // the thumbprint), read the legacy VMs, plan them, map a portgroup, place, precheck, move.
+  // A legacy vCenter as a second source, driven through the stages: Discover (connect, pin, read), Select (the
+  // legacy side), Map & Stage (landing spot + portgroups, then Stage), Execute (move), then the queue and Validate.
   async migrate() {
-    await open('migrate');
-    const sel = (k) => document.querySelector('select[data-k="' + k + '"]');
-    const pick = (k, label) => { const el = sel(k); const o = [...el.options].find((x) => x.textContent.startsWith(label));
-      if (!o) { H.notes.push('no option ' + label + ' in ' + k); return false; } el.value = o.value; el.dispatchEvent(new Event('change', { bubbles: true })); return true; };
-    check('the connect form renders', document.querySelector('[data-act="connect"]'));
-    check('the source comes from the environment', document.querySelector('[data-k="source_server"]').value === HP.get('src'));
+    const setSel = (el, label) => { const o = [...el.options].find((x) => x.textContent.startsWith(label));
+      if (!o) { H.notes.push('no option ' + label); return false; } el.value = o.value; el.dispatchEvent(new Event('change', { bubbles: true })); return true; };
+    await open('discover');
+    check('Discover offers a legacy vCenter', document.querySelector('#sec-legacy [data-act="xConnect"]'));
+    check('its address comes from the environment', document.querySelector('[data-k="source_server"]').value === HP.get('src'));
     let known = await jobIds();
     type('[data-k="thumbprint"]', HP.get('thumb'));
-    click('[data-act="connect"]');
+    click('[data-act="xConnect"]');
     check('connect job succeeds', ((await waitJob('migrate_connect', known)) || {}).status === 'succeeded');
-    check('the page says connected', await waitFor(() => S.view.d && S.view.d.source.server && document.querySelector('[data-act="readTargets"]'), 15000));
+    check('Discover shows it connected', await waitFor(() => document.querySelector('[data-act="xInventory"]'), 15000));
     known = await jobIds();
-    click('[data-act="readInventory"]');
+    click('[data-act="xInventory"]');
     check('the legacy VMs are read', ((await waitJob('migrate_inventory', known)) || {}).status === 'succeeded');
-    check('the legacy VMs are listed', await waitFor(() => document.querySelectorAll('[data-act="invSel"]').length === 6, 15000));
+    await open('select');
+    check('Select offers both sources', await waitFor(() => document.querySelector('[data-act="xSrc"][data-k="legacy"]'), 10000));
+    click('[data-act="xSrc"][data-k="legacy"]');
+    check('the legacy VMs are listed', await waitFor(() => document.querySelectorAll('[data-change="xSel"]').length === 6, 10000));
     check('no markup injected', noInjection());
-    click('[data-act="invAll"]');
-    await waitFor(() => !document.querySelector('[data-act="addToPlan"]').disabled, 3000);
-    click('[data-act="addToPlan"]');
-    check('six VMs in the plan', await waitFor(() => document.querySelectorAll('[data-act="recSel"]').length === 6, 15000));
-    // both legacy portgroups are offered as rows; map each to a VCF portgroup and save
-    for (const [i, target] of [[0, 'VLAN197-Prod'], [1, 'VLAN200-DB']]) {
-      const el = document.querySelectorAll('select[data-change="pgEdit"]')[i];
-      if (el) { el.value = target; el.dispatchEvent(new Event('change', { bubbles: true })); await sleep(30); }
+    const all = document.querySelector('[data-change="xSelMany"]');
+    all.checked = true; all.dispatchEvent(new Event('change', { bubbles: true }));
+    check('six legacy VMs selected', await waitFor(async () => (await GET('/api/migrate')).inventory.selected === 6, 10000));
+    await open('stage');
+    check('Map & Stage shows the landing map', await waitFor(() => document.querySelector('#sec-landing'), 15000));
+    check('every selected legacy folder is listed, none typed by hand', document.querySelectorAll('#sec-landing [data-act="xlOwn"]').length === 3
+      && !document.querySelector('#sec-landing input[data-k="source_folder"]'));
+    // the default landing spot (first block); every folder inherits it. Each change re-renders: query fresh.
+    check('until a namespace is chosen, nothing else can be', document.querySelector('#sec-landing select[data-f="/"][data-k="cluster"]').disabled);
+    check('the preview says a namespace is missing', await waitFor(() => /without a destination namespace/.test(document.querySelector('#stage-preview').textContent), 5000));
+    for (const [k, lbl] of [['namespace', 'prod-web-ns1'], ['cluster', 'PROD-CL01'], ['vm_folder', 'Production/Web'], ['datastore', 'vsanDatastore'], ['policy', 'Gold']]) {
+      setSel(document.querySelector('#sec-landing select[data-f="/"][data-k="' + k + '"]'), lbl); await sleep(40);
     }
-    click('[data-act="pgSave"]');
-    check('the portgroup map is saved', await waitFor(async () => (await GET('/api/migrate')).pg_map.rows.length === 2, 10000));
-    click('[data-act="recAll"]');
-    await sleep(50);
-    pick('cluster', 'PROD-CL01'); await sleep(30);
-    pick('vm_folder', 'Production/Web'); await sleep(30);
-    pick('datastore', 'vsanDatastore'); await sleep(30);
-    pick('policy', 'Gold'); await sleep(30);
-    check('a DRS cluster offers no datastore its hosts do not mount', ![...sel('datastore').options].some((o) => o.textContent.startsWith('DMZ-DS')));
-    click('[data-act="applyPlace"]');
-    check('all six are placed', await waitFor(async () => (await GET('/api/migrate')).records.every((r) => r.placement && r.placement.cluster === 'PROD-CL01'), 10000));
+    check('the default names its namespace', /Imported into prod-web-ns1/.test(document.querySelector('#sec-landing').textContent));
+    check('a datastore the cluster\'s hosts do not mount is not offered',
+      ![...document.querySelector('#sec-landing select[data-f="/"][data-k="datastore"]').options].some((o) => o.textContent.startsWith('DMZ-DS')));
+    click('#sec-landing [data-act="xlOwn"]');
+    check('a folder can get a spot of its own, starting from the default', await waitFor(() => document.querySelectorAll('#sec-landing select[data-k="cluster"]').length === 2, 3000));
+    click('#sec-landing [data-act="xlDel"]');
+    check('and go back to the default', await waitFor(() => document.querySelectorAll('#sec-landing select[data-k="cluster"]').length === 1, 3000));
+    const want = { 'Old-VLAN197': 'VLAN197-Prod', 'Old-VLAN200': 'VLAN200-DB' };
+    for (let i = 0; i < document.querySelectorAll('#sec-xpg input[data-k="source_portgroup"]').length; i++) {
+      // every change re-renders the page: query each row fresh
+      const inp = document.querySelectorAll('#sec-xpg input[data-k="source_portgroup"]')[i];
+      if (want[inp.value]) { setSel(document.querySelectorAll('#sec-xpg select[data-k="target_portgroup"]')[i], want[inp.value]); await sleep(40); }
+    }
+    await sleep(200);
+    check('both portgroups are mapped', await waitFor(() => S.view.xpg.filter((r) => r.target_portgroup).length === 2, 5000));
+    check('the legacy preview names a namespace for every VM', await waitFor(() => {
+      const l = (S.view.preview || {}).legacy; return l && l.records.length === 6 && l.records.every((r) => r.namespace === 'prod-web-ns1' && !r.problem);
+    }, 10000), JSON.stringify(((S.view.preview || {}).legacy || {}).problems));
+    click('[data-act="stage"]');
+    check('staging asks first', await waitFor(() => document.querySelector('#modal-root [data-m="yes"]'), 5000));
+    click('#modal-root [data-m="yes"]');
+    check('the result offers the waves', await waitFor(() => document.querySelector('#modal-root [data-m="no"]'), 10000));
+    click('#modal-root [data-m="no"]');
+    check('six legacy VMs are staged with a landing spot', await waitFor(async () => {
+      const r = (await GET('/api/migrate')).records; return r.length === 6 && r.every((x) => x.placement.cluster === 'PROD-CL01' && x.wave >= 1);
+    }, 10000));
+    await open('waves');
+    check('Waves shows the VMs still to move', await waitFor(() => document.querySelector('[data-act="xMoveWave"]'), 10000));
+    await open('execute');
+    check('Execute has a move step', await waitFor(() => document.querySelector('#sec-move [data-act="xMove"]'), 15000));
     known = await jobIds();
-    click('[data-act="check"]');
-    check('precheck job finishes', !!(await waitJob('migrate_check', known)));
-    check('nothing is held', (await GET('/api/migrate')).records.every((r) => !r.blocked));
-    known = await jobIds();
-    click('[data-act="move"]');
+    click('[data-act="xMove"]');
     check('a move asks first', await waitFor(() => document.querySelector('#modal-root [data-m="yes"]'), 5000));
     click('#modal-root [data-m="yes"]');
     check('the move job finishes', !!(await waitJob('migrate_run', known)));
-    check('every VM landed and verified', await waitFor(async () => (await GET('/api/migrate')).records.every((r) => r.state === 'mig_verified'), 20000));
-    check('the page leads on to Discover', await waitFor(() => document.querySelector('.flow-next [data-to="discover"]'), 10000));
-    check('migrate view never broke', !brokeView());
+    check('every VM moved and joined the import queue', await waitFor(async () => (await GET('/api/migrate')).records.every((r) => r.state === 'mig_verified' && r.handed_off_at), 20000));
+    check('they are pending in the queue', await waitFor(async () => (await GET('/api/vms')).vms.filter((x) => x.state === 'pending' && /^vm-91/.test(x.moref)).length === 6, 10000));
+    await open('validate');
+    check('Validate lists the post-move checks', await waitFor(() => document.querySelectorAll('#view .tag.ok').length >= 6, 10000));
+    check('no view broke', !brokeView());
   },
   async discoverProfile() {
     await open('discover');
@@ -497,8 +520,9 @@ const SCENARIOS = {
     }
     const rowsBefore = S.view.fr.length;
     click('[data-act="addRow"][data-m="f"]:not([data-key])');
-    await sleep(100);
     const i = rowsBefore;
+    // the page also loads the legacy vCenter's state: wait for the row rather than a fixed time
+    check('a new map row appears', await waitFor(() => document.querySelector('#f-' + i + '-folder'), 5000));
     type('#f-' + i + '-folder', 'Production');
     type('#f-' + i + '-namespace', 'zz-stress-ns');
     check('a new map row re-previews live', await waitFor(() => recs().some((r) => r.namespace === 'zz-stress-ns'), 8000), recs().map((r) => r.namespace).slice(0, 3));
@@ -1037,17 +1061,17 @@ const SCENARIOS = {
   },
 
   async flow() {
-    // ---- the sidebar: five stages as a stepper, then two collapsible groups
+    // ---- the sidebar: six stages as a stepper, then two collapsible groups
     await open('discover');
     Object.keys(NAVG).forEach((k) => { delete NAVG[k]; });   // landing on Overview opened Monitor
     renderNav();
     const steps = [...document.querySelectorAll('#nav .flow-nav .flow-step')];
-    check('the sidebar leads with the five stages, in order', steps.map((a) => a.getAttribute('href')).join(' ') === '#/discover #/select #/stage #/waves #/execute',
+    check('the sidebar leads with the six stages, in order', steps.map((a) => a.getAttribute('href')).join(' ') === '#/discover #/select #/stage #/waves #/execute #/validate',
       steps.map((a) => a.getAttribute('href')).join(' '));
     check('each stage says where it stands', /VMs? found/.test(steps[0].textContent) && /selected/.test(steps[1].textContent) && /in the queue/.test(steps[2].textContent)
       && /waves?/.test(steps[3].querySelector('small').textContent), steps.map((a) => a.textContent.replace(/\s+/g, ' ').trim()).join(' | '));
     check('stages that are done carry a tick', document.querySelectorAll('#nav .flow-nav li.done').length >= 3);
-    check('the header says which step you are on', /step 1 of 5/.test(document.querySelector('#nav .flow-h').textContent));
+    check('the header says which step you are on', /step 1 of 6/.test(document.querySelector('#nav .flow-h').textContent));
     const grp = (g) => document.querySelector('#nav .nav-grp[data-g="' + g + '"]');
     const shown = (sel) => { const el = document.querySelector(sel); return !!(el && el.offsetParent); };
     check('Monitor and Admin start closed', !grp('monitor').classList.contains('open') && !grp('admin').classList.contains('open'));

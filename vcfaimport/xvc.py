@@ -387,14 +387,17 @@ def match_pg(name: str, mapping: Dict[str, Dict[str, str]]) -> Optional[Dict[str
 
 
 # =============================================================================== plan (source selection)
-META_SRC_INV = "xvc_source_inventory"   # the legacy VMs as last read: what the console's picker lists
 META_LAST_CHECK = "xvc_last_check"      # {mig id: [hold records]} from the last check or run
+
+# namespace first: where a legacy VM is imported is decided before where it lands (user, 2026-12-16)
+LANDING_COLUMNS = ["source_folder", "namespace", "cluster", "pool", "host", "vm_folder", "datastore", "policy"]
+LANDING_MAP_NAME = "xvc-landing-map.csv"
 
 
 def read_source_inventory(store: st.Store, src_rest: VCenterClient, src_server: str,
                           log: Callable[[str], None] = print) -> List[Dict[str, Any]]:
-    """Read the legacy VMs (REST, the same `discover` as the VCF side minus namespaces, tags and
-    compliance) and keep a snapshot the picker lists. Nothing is planned yet."""
+    """Discover on the legacy vCenter: read its VMs (REST, the same `discover` as the VCF side minus
+    namespaces, tags and compliance) into `xvc_discovered`, keeping each VM's selection."""
     from .vcenter import discover
     vms = discover(src_rest, with_tools=True, with_placement=True, with_tags=False, with_namespaces=False,
                    with_subnets=False, with_storage_compliance=False, log=log)
@@ -403,44 +406,224 @@ def read_source_inventory(store: st.Store, src_rest: VCenterClient, src_server: 
              "tools": v.tools_status or "", "networks": sorted({n.network_name for n in v.nics if n.network_name}),
              "disks_gb": round(sum(float(d.get("capacity_gb") or 0) for d in (v.facts.get("disks") or {}).values()), 1),
              "instance_uuid": v.facts.get("instance_uuid", "")} for v in vms]
-    store.set_meta(META_SRC_INV, {"server": src_server, "read_at": time.strftime("%Y-%m-%d %H:%M:%S"), "vms": rows})
-    log("read {} VM(s) from the legacy vCenter {}".format(len(rows), src_server))
+    out = store.upsert_xvc_discovered(src_server, rows)
+    store.set_meta("xvc_discovered_at", time.strftime("%Y-%m-%d %H:%M:%S"))
+    log("read {} VM(s) from the legacy vCenter {} ({} selected)".format(len(rows), src_server, out["selected"]))
     return rows
 
 
-def add_to_plan(store: st.Store, *, folders: Sequence[str] = (), names: Sequence[str] = (),
-                morefs: Sequence[str] = (), log: Callable[[str], None] = print) -> Dict[str, Any]:
-    """Create a mig_pending record for each cached legacy VM matching --folder / --name / --moref."""
-    if not (folders or names or morefs):
-        raise XvcError("say which VMs: a folder, a name or a moref")
-    inv = store.get_meta(META_SRC_INV) or {}
-    src = store.get_meta(META_SOURCE) or {}
+def _registered_source(store: st.Store) -> str:
+    src = (store.get_meta(META_SOURCE) or {}).get("server")
     if not src:
-        raise XvcError("no source registered -- connect to the legacy vCenter first")
-    if not inv.get("vms"):
-        raise XvcError("the legacy inventory has not been read yet")
-    if normalize_server(inv.get("server", "")) != normalize_server(src.get("server", "")):
-        raise XvcError("the cached legacy inventory came from {}, not the registered source {}; read it again"
-                       .format(inv.get("server"), src.get("server")))
-    chosen = [v for v in inv["vms"] if (morefs and v["moref"] in morefs)
+        raise XvcError("no legacy vCenter connected -- connect it on Discover first (or `migrate connect`)")
+    return src
+
+
+def select_legacy(store: st.Store, *, folders: Sequence[str] = (), names: Sequence[str] = (),
+                  morefs: Sequence[str] = (), selected: bool = True,
+                  log: Callable[[str], None] = print) -> Dict[str, Any]:
+    """Select: tick (or untick) legacy VMs to move. Nothing is planned until Stage."""
+    if not (folders or names or morefs):
+        raise XvcError("say which legacy VMs: a folder, a name or a moref")
+    src = _registered_source(store)
+    inv = store.query_xvc_discovered(src_vc=src)
+    if not inv:
+        raise XvcError("the legacy vCenter's VMs have not been read yet (Discover)")
+    chosen = [v["moref"] for v in inv if (morefs and v["moref"] in morefs)
               or (names and any(fnmatch.fnmatch(v["name"].lower(), n.lower()) for n in names))
               or (folders and folder_matches(v["folder"], list(folders)))]
-    added = 0
-    for v in chosen:
-        _rec, created = store.upsert_migration(src["server"], v["moref"], v["name"], v.get("instance_uuid", ""),
-                                               v["folder"])
-        added += int(created)
-    log("{} legacy VM(s) matched; {} new migration record(s)".format(len(chosen), added))
-    return {"matched": len(chosen), "added": added, "names": [v["name"] for v in chosen]}
+    store.set_xvc_selected(src, chosen, selected)
+    log("{} {} legacy VM(s)".format("selected" if selected else "unselected", len(chosen)))
+    return {"matched": len(chosen), "selected": len(store.query_xvc_discovered(src_vc=src, selected=True))}
+
+
+# ------------------------------------------------------------------------------- landing map
+def default_landing_map_path(cfg: Any) -> str:
+    base = Path(cfg.source_path).parent if getattr(cfg, "source_path", None) else Path(cfg.workdir).expanduser()
+    return str(base / LANDING_MAP_NAME)
+
+
+def read_landing_rows(path: str) -> List[Dict[str, str]]:
+    p = Path(path).expanduser()
+    if not p.is_file():
+        return []
+    import csv
+    try:
+        with p.open("r", encoding="utf-8-sig", newline="") as fh:
+            reader = csv.DictReader(fh)
+            fields = {(k or "").strip().lower(): k for k in (reader.fieldnames or [])}
+            if "source_folder" not in fields:
+                raise SelectionError("{}: needs a 'source_folder' column".format(p))
+            return [{name: str(raw.get(orig) or "").strip() for name, orig in fields.items()} for raw in reader]
+    except (UnicodeDecodeError, csv.Error) as exc:
+        raise SelectionError("landing map ({}) is not a readable CSV: {}".format(p, exc))
+
+
+def landing_from_rows(rows: Any, where: str = "landing map") -> Dict[str, Dict[str, str]]:
+    """legacy folder (glob, subtree) -> where its VMs land. Every destination field but host is required."""
+    out: Dict[str, Dict[str, str]] = {}
+    for row in _map_rows(rows, where):
+        folder = str(row.get("source_folder") or "").strip().strip("/")
+        if not folder and not str(row.get("source_folder") or "").strip():
+            continue
+        entry = {c: str(row.get(c) or "").strip() for c in LANDING_COLUMNS[1:]}
+        missing = [c for c in ("namespace", "cluster", "vm_folder", "datastore", "policy") if not entry[c]]
+        if missing:
+            raise SelectionError("{}: '{}' has no {}".format(where, folder or "/", ", ".join(missing)))
+        out[folder] = entry
+    return out
+
+
+def write_landing_map(path: str, rows: Sequence[Dict[str, Any]]) -> int:
+    landing_from_rows(rows)
+    return write_map_rows(path, LANDING_COLUMNS, rows)
+
+
+def match_landing(folder: str, mapping: Dict[str, Dict[str, str]]) -> Optional[Tuple[str, Dict[str, str]]]:
+    """Most specific legacy folder wins (same rule as the folder map)."""
+    best: Optional[Tuple[int, str, Dict[str, str]]] = None
+    for pattern, entry in mapping.items():
+        if pattern == "" or folder_matches(folder or "", [pattern]):
+            score = len(pattern)
+            if best is None or score > best[0]:
+                best = (score, pattern, entry)
+    return (best[1], best[2]) if best else None
+
+
+def stage_legacy(store: st.Store, landing: Dict[str, Dict[str, str]], folder_map: Dict[str, Any], *,
+                 wave: Optional[int] = None, dry_run: bool = False,
+                 pg_map: Optional[Dict[str, Dict[str, str]]] = None) -> Dict[str, Any]:
+    """Stage: every selected legacy VM gets a migration record, its landing spot and the namespace it will import into
+    (both from the landing map; a hand-placed VM falls back to the folder map on its landing folder -- never guessed)
+    and its wave (`wave` when given,
+    else the folder map's wave for the landing folder, else the record's own, else 1). VMs already moving or
+    moved keep everything. Problems name the VMs that cannot move as staged."""
+    from .discovery import match_folder_map
+    src = (store.get_meta(META_SOURCE) or {}).get("server")
+    if not src:
+        return {"records": [], "problems": [], "staged": 0, "unlanded": {}}
+    cat = store.get_meta(META_CATALOG) or {}
+    existing = {r["src_moref"]: r for r in store.query_migrations() if r["src_vc"] == src}
+    records, problems, unlanded, staged = [], [], {}, 0   # type: ignore[var-annotated]
+    for vm in store.query_xvc_discovered(src_vc=src, selected=True):
+        rec = existing.get(vm["moref"])
+        locked = rec is not None and rec["state"] not in st.MIG_PLACEABLE_STATES
+        hit = match_landing(vm["folder"], landing)
+        placement, problem = (rec or {}).get("placement") or {}, ""
+        if not locked:
+            if hit:
+                e = hit[1]
+                try:
+                    placement = resolve_placement(cat, cluster=e["cluster"], pool=e["pool"] or None, host=e["host"] or None,
+                                                  vm_folder=e["vm_folder"], datastore=e["datastore"], policy=e["policy"])
+                except SelectionError as exc:
+                    problem = "landing map entry '{}': {}".format(hit[0] or "/", exc)
+                    placement = {}
+            elif not placement:
+                unlanded[vm["folder"] or "(root)"] = unlanded.get(vm["folder"] or "(root)", 0) + 1
+                problem = "no landing spot for folder {}".format(vm["folder"] or "(root)")
+        fm = match_folder_map(placement.get("folder", ""), folder_map) if placement and folder_map else None
+        namespace = (hit[1].get("namespace") if hit and not locked else "") or ((rec or {}).get("namespace") if locked
+                                                                                 else "") or (fm.namespace if fm else "")
+        if not namespace and not problem:
+            problem = "no destination namespace -- choose one under 'Where the legacy VMs land'"
+        if placement and namespace and not problem and not locked:
+            offered = ((store.get_meta("vc_storage_policies") or {}).get("namespaces") or {}).get(namespace)
+            if offered is not None and placement.get("policy_id") not in offered:
+                problem = "storage policy {} is not one namespace {} offers ({})".format(
+                    placement.get("policy"), namespace,
+                    ", ".join(sorted(cat.get("policies", {}).get(x, x) for x in offered)) or "none")
+        if pg_map is not None and not problem:
+            unmapped = [n for n in vm.get("networks") or [] if match_pg(n, pg_map) is None]
+            if unmapped:
+                problem = "portgroup {} not mapped to a VCF portgroup".format(", ".join(unmapped))
+        w = (rec or {}).get("wave") if locked else (wave or (fm.wave if fm and fm.wave else None)
+                                                     or (rec or {}).get("wave") or 1)
+        if problem:
+            problems.append("{}: {}".format(vm["name"], problem))
+        records.append({"moref": vm["moref"], "vm_name": vm["name"], "folder": vm["folder"], "wave": w,
+                        "namespace": namespace if not locked else (rec or {}).get("namespace", ""),
+                        "placement": placement, "state": (rec or {}).get("state") or "new", "locked": locked,
+                        "problem": problem})
+        if dry_run or locked:
+            continue
+        mig, _created = store.upsert_migration(src, vm["moref"], vm["name"], vm.get("instance_uuid", ""), vm["folder"])
+        store.set_mig_stage(mig["id"], placement, int(w), namespace)
+        clear_holds(store, [mig["id"]], why="staged again")
+        staged += 1
+    if staged and not dry_run:
+        store.log_event("staged {} legacy VM(s) to move".format(staged))
+    return {"records": records, "problems": problems, "staged": staged, "unlanded": unlanded}
 
 
 def plan(store: st.Store, src_rest: VCenterClient, src_server: str, *, folders: Sequence[str] = (),
-         names: Sequence[str] = (), morefs: Sequence[str] = (), log: Callable[[str], None] = print) -> Dict[str, Any]:
-    """`migrate plan`: read the legacy inventory, then plan the matching VMs."""
+         names: Sequence[str] = (), morefs: Sequence[str] = (), landing: Optional[Dict[str, Dict[str, str]]] = None,
+         folder_map: Optional[Dict[str, Any]] = None, log: Callable[[str], None] = print) -> Dict[str, Any]:
+    """`migrate plan`: read the legacy inventory, select the matching VMs and stage them."""
     if not (folders or names or morefs):
         raise XvcError("say which VMs: --folder, --name or --moref")
     read_source_inventory(store, src_rest, src_server, log=log)
-    return add_to_plan(store, folders=folders, names=names, morefs=morefs, log=log)
+    sel = select_legacy(store, folders=folders, names=names, morefs=morefs, log=log)
+    out = stage_legacy(store, landing or {}, folder_map or {})
+    for p in out["problems"]:
+        log("  ! " + p)
+    log("{} legacy VM(s) staged to move".format(out["staged"]))
+    return dict(sel, staged=out["staged"], problems=out["problems"])
+
+
+def hand_off(store: st.Store, cfg: Any, trest: VCenterClient, *, folder_map: Dict[str, Any],
+             network_map: Optional[Dict[str, Any]], ids: Optional[Sequence[int]] = None,
+             log: Callable[[str], None] = print) -> Dict[str, Any]:
+    """Landed and verified VMs join the import queue in their own wave: read just them on the VCF vCenter
+    (no reconcile -- a partial pass removes nothing), select them with the namespace and wave staging gave
+    them, and stage them like any other VM. Idempotent: a VM already handed off is left alone."""
+    from .discovery import stage
+    from .vcenter import discover
+    recs = [r for r in store.query_migrations(states=[st.M_VERIFIED], ids=ids)
+            if r.get("target_moref") and not r.get("handed_off_at")]
+    if not recs:
+        return {"handed_off": 0, "problems": []}
+    known = store.get_meta("vcenter")
+    if known and normalize_server(known) != normalize_server(trest.server):
+        raise XvcError("this workspace discovers {}, not {}".format(known, trest.server))
+    by_moref = {r["target_moref"]: r for r in recs}
+    vms = discover(trest, only_morefs=list(by_moref), with_tools=True, with_tags=True, policy_namespaces=sorted(
+        {r["namespace"] for r in recs if r["namespace"]}), log=log)
+    found = {v.moref for v in vms}
+    store.upsert_discovered(vms, fetched={"tools": True, "placement": True, "tags": True, "storage": True})
+    if not known:
+        store.set_meta("vcenter", trest.server)
+    problems = ["{}: {} not found on the VCF vCenter".format(r["vm_name"], m) for m, r in by_moref.items()
+                if m not in found]
+    ready = [m for m in by_moref if m in found]
+    for m in ready:
+        r = by_moref[m]
+        store.set_selected([m], True, namespace=r["namespace"] or None, wave=int(r["wave"] or 1))
+    result = stage(store.query_discovered(morefs=ready), cfg, mapping=network_map, folder_mapping=folder_map)
+    problems += result.problems
+    staged = {rec.moref for rec in result.records}
+    if result.records:
+        store.sync_inventory(result.records)
+    for m in ready:
+        if m in staged:
+            store.mark_handed_off(by_moref[m]["id"], m)
+            log("  +  {} joined the import queue (wave {}, {})".format(by_moref[m]["vm_name"], by_moref[m]["wave"],
+                                                                        by_moref[m]["namespace"]))
+    for p in problems:
+        log("  !  " + p)
+    if staged:
+        store.log_event("{} VM(s) moved from the legacy vCenter joined the import queue".format(len(staged)))
+    return {"handed_off": len(staged), "problems": problems}
+
+
+def clear_holds(store: st.Store, ids: Optional[Sequence[int]] = None, why: str = "") -> None:
+    """Forget saved check results (all, or these records'): what they judged has changed -- a map, a staging,
+    a placement -- so showing them would present a stale verdict as the current one."""
+    snap = store.get_meta(META_LAST_CHECK) or {}
+    if not snap.get("records"):
+        return
+    keep = {} if ids is None else {k: v for k, v in snap["records"].items() if k not in {str(i) for i in ids}}
+    store.set_meta(META_LAST_CHECK, dict(snap, records=keep, cleared=why or snap.get("cleared", "")))
 
 
 def save_holds(store: st.Store, holds: Dict[int, List[Dict[str, Any]]]) -> None:
@@ -477,9 +660,7 @@ def place(store: st.Store, records: Sequence[Dict[str, Any]], placement: Dict[st
             refused.append(str(exc))
     if changed:
         # the last check judged the old destination: forget it rather than show a stale verdict
-        snap = store.get_meta(META_LAST_CHECK) or {}
-        recs = {k: v for k, v in (snap.get("records") or {}).items() if k not in changed}
-        store.set_meta(META_LAST_CHECK, dict(snap, records=recs))
+        clear_holds(store, [int(i) for i in changed], why="placement changed")
     return done, refused
 
 
@@ -637,7 +818,7 @@ class Migrator:
         if compat is not True:
             holds.append(_hold(rec, "mig_ds_policy_incompatible", "{} with {}: {}".format(
                 p["policy"], ds["name"], "not compatible" if compat is False else "the VCF vCenter could not say")))
-        namespace = self.namespace_for(p["folder"])
+        namespace = rec.get("namespace") or self.namespace_for(p["folder"])
         disk_ids = [str(d.get("key")) for d in disks]
         if not namespace:
             holds.append(_hold(rec, "mig_no_namespace", "folder {}".format(p["folder"] or "(root)")))
@@ -1120,32 +1301,52 @@ def plan_lines(store: st.Store, holds_by_id: Optional[Dict[int, List[Dict[str, A
     return lines or ["  no migration records -- `migrate plan --folder ...` first"]
 
 
-def overview(store: st.Store, pg_map_path: str) -> Dict[str, Any]:
-    """Everything the console's migrate page shows, from the store alone (no vCenter call)."""
+def overview(store: st.Store, pg_map_path: str, landing_map_path: str) -> Dict[str, Any]:
+    """Everything the console shows about the legacy vCenter, from the store alone (no vCenter call)."""
     src = store.get_meta(META_SOURCE) or {}
     pin = store.get_meta(META_PIN) or {}
     cat = store.get_meta(META_CATALOG) or {}
-    inv = store.get_meta(META_SRC_INV) or {}
     last = store.get_meta(META_LAST_CHECK) or {}
     held = last.get("records") or {}
-    try:
-        pg_rows = read_pg_map_rows(pg_map_path)
-        pg_error = ""
-    except SelectionError as exc:
-        pg_rows, pg_error = [], str(exc)
+
+    def rows_of(reader, path):
+        try:
+            return reader(path), ""
+        except SelectionError as exc:
+            return [], str(exc)
+    pg_rows, pg_error = rows_of(read_pg_map_rows, pg_map_path)
+    landing_rows, landing_error = rows_of(read_landing_rows, landing_map_path)
     records = []
     for r in status_rows(store):
         hs = held.get(str(r["id"])) or []
         records.append({k: r.get(k) for k in ("id", "src_moref", "vm_name", "src_folder", "state", "placement",
                                               "target_moref", "progress", "attempts", "message", "updated_at",
-                                              "landed_at", "post_check", "discovered", "selected", "queued")}
+                                              "landed_at", "post_check", "discovered", "selected", "queued",
+                                              "wave", "namespace", "handed_off_at")}
                        | {"holds": [dict(h, title=eligibility.cause(h["code"])["title"]) for h in hs],
                           "blocked": bool(eligibility.mig_blocking(hs))})
+    waves: Dict[int, Dict[str, int]] = {}
+    for r in records:
+        w = waves.setdefault(int(r["wave"] or 0), {})
+        w[r["state"]] = w.get(r["state"], 0) + 1
+    inv = store.query_xvc_discovered(src_vc=src.get("server")) if src.get("server") else []
+    snap = store.get_meta("vc_storage_policies") or {}
+    names = dict(snap.get("names") or {}, **(cat.get("policies") or {}))
+    offered = snap.get("namespaces") or {}
+    listed = {(n.get("namespace") or "").strip() for n in (store.get_meta("vc_namespaces") or {}).get("namespaces") or []}
+    namespaces = [{"name": ns, "policies": None if offered.get(ns) is None else sorted(names.get(p, p) for p in offered[ns])}
+                  for ns in sorted((listed | set(offered) | set(store.namespaces())) - {""})]
     return {
+        "namespaces": namespaces,
         "source": src, "pin": {k: pin.get(k) for k in ("server", "thumbprint", "sha256", "pinned_at", "instance_uuid")}
         if pin else {}, "locator_user": store.get_meta(META_LOCATOR_USER) or "",
-        "catalog": cat, "source_inventory": {"read_at": inv.get("read_at"), "server": inv.get("server"),
-                                             "vms": inv.get("vms") or []},
+        "catalog": cat,
+        "inventory": {"read_at": store.get_meta("xvc_discovered_at"), "vms": inv,
+                      "selected": sum(1 for v in inv if v["selected"])},
         "records": records, "counts": store.migration_counts(), "checked_at": last.get("at"),
+        "checks_cleared": last.get("cleared", ""),
+        "waves": [{"wave": w, "counts": c} for w, c in sorted(waves.items())],
         "pg_map": {"path": pg_map_path, "rows": pg_rows, "error": pg_error, "columns": PG_MAP_COLUMNS},
+        "landing_map": {"path": landing_map_path, "rows": landing_rows, "error": landing_error,
+                        "columns": LANDING_COLUMNS},
     }

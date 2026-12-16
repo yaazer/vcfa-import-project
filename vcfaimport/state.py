@@ -287,6 +287,25 @@ CREATE TABLE IF NOT EXISTS mig_transitions (
     actor      TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_migtr_mig ON mig_transitions(mig_id);
+
+-- The legacy vCenter's VMs as last read (Discover), and which are selected to move (Select).
+CREATE TABLE IF NOT EXISTS xvc_discovered (
+    src_vc        TEXT NOT NULL,
+    moref         TEXT NOT NULL,
+    name          TEXT NOT NULL DEFAULT '',
+    folder        TEXT NOT NULL DEFAULT '',
+    cluster       TEXT NOT NULL DEFAULT '',
+    power_state   TEXT NOT NULL DEFAULT '',
+    cpu_count     INTEGER NOT NULL DEFAULT 0,
+    memory_mb     INTEGER NOT NULL DEFAULT 0,
+    tools_status  TEXT NOT NULL DEFAULT '',
+    networks      TEXT NOT NULL DEFAULT '',
+    disks_gb      REAL NOT NULL DEFAULT 0,
+    instance_uuid TEXT NOT NULL DEFAULT '',
+    selected      INTEGER NOT NULL DEFAULT 0,
+    discovered_at TEXT NOT NULL,
+    PRIMARY KEY (src_vc, moref)
+);
 """
 
 M_PENDING = "mig_pending"            # planned; not moved
@@ -348,6 +367,11 @@ ADDED_COLUMNS = {
     ],
     "events": [
         ("actor", "TEXT"),
+    ],
+    "migrations": [
+        ("wave", "INTEGER NOT NULL DEFAULT 0"),           # the wave it moves (and then imports) in
+        ("namespace", "TEXT NOT NULL DEFAULT ''"),        # where it is imported (landing map)
+        ("handed_off_at", "TEXT"),                         # discovered + staged into the import queue
     ],
 }
 
@@ -476,8 +500,10 @@ class Store:
             self.conn.execute("DELETE FROM meta WHERE key IN ({})".format(",".join("?" * len(meta))), meta)
             if keep_discovered:
                 self.conn.execute("UPDATE discovered SET selected=0, namespace='', wave=0, notes='', app=''")
+                self.conn.execute("UPDATE xvc_discovered SET selected=0")
             else:
                 self.conn.execute("DELETE FROM discovered")
+                self.conn.execute("DELETE FROM xvc_discovered")
 
     def note_in_ledger(self, event: str, message: str, **extra: Any) -> None:
         """A line in the ledger that is not a VM transition, e.g. a campaign reset."""
@@ -1413,6 +1439,77 @@ class Store:
                               (vm_name, src_folder, instance_uuid or row["instance_uuid"], now, row["id"]))
             self.conn.commit()
         return self.get_migration(row["id"]), False
+
+    def set_mig_stage(self, mig_id: int, placement: Dict[str, Any], wave: int, namespace: str) -> bool:
+        """Staging: where it lands, which wave it moves in, which namespace it imports into. Only while it is
+        still on the source; False (and nothing changed) otherwise. An event, not a transition."""
+        rec = self.get_migration(mig_id)
+        if rec is None or rec["state"] not in MIG_PLACEABLE_STATES:
+            return False
+        self.conn.execute("UPDATE migrations SET placement_json=?, wave=?, namespace=?, updated_at=? WHERE id=?",
+                          (json.dumps(placement, sort_keys=True), int(wave), namespace, _now(), mig_id))
+        self.conn.commit()
+        return True
+
+    def set_mig_wave(self, ids: Sequence[int], wave: int) -> Tuple[int, List[str]]:
+        moved, refused = 0, []
+        for rec in self.query_migrations(ids=list(ids)):
+            if rec["state"] not in MIG_PLACEABLE_STATES:
+                refused.append("{} is {}".format(rec["vm_name"], rec["state"]))
+                continue
+            self.conn.execute("UPDATE migrations SET wave=? WHERE id=?", (int(wave), rec["id"]))
+            moved += 1
+        self.conn.commit()
+        if moved:
+            self.log_event("{} legacy VM(s) moved to wave {}".format(moved, wave))
+        return moved, refused
+
+    def mark_handed_off(self, mig_id: int, target_moref: str) -> None:
+        self.conn.execute("UPDATE migrations SET handed_off_at=?, target_moref=? WHERE id=?",
+                          (_now(), target_moref, mig_id))
+        self.conn.commit()
+
+    # legacy inventory (Discover / Select)
+    def upsert_xvc_discovered(self, src_vc: str, rows: Sequence[Dict[str, Any]]) -> Dict[str, int]:
+        """Replace the legacy inventory with a fresh read, keeping each VM's selection."""
+        keep = {r["moref"] for r in self.conn.execute(
+            "SELECT moref FROM xvc_discovered WHERE src_vc=? AND selected=1", (src_vc,))}
+        now = _now()
+        with self.conn:
+            self.conn.execute("DELETE FROM xvc_discovered")      # one legacy vCenter per workspace
+            for r in rows:
+                self.conn.execute(
+                    "INSERT INTO xvc_discovered(src_vc, moref, name, folder, cluster, power_state, cpu_count, memory_mb, "
+                    "tools_status, networks, disks_gb, instance_uuid, selected, discovered_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (src_vc, r["moref"], r.get("name", ""), r.get("folder", ""), r.get("cluster", ""),
+                     r.get("power_state", ""), int(r.get("cpu") or 0), int(r.get("memory_mb") or 0),
+                     r.get("tools", ""), ",".join(r.get("networks") or []), float(r.get("disks_gb") or 0),
+                     r.get("instance_uuid", ""), 1 if r["moref"] in keep else 0, now))
+        return {"vms": len(rows), "selected": len(keep & {r["moref"] for r in rows})}
+
+    def query_xvc_discovered(self, src_vc: Optional[str] = None, selected: Optional[bool] = None) -> List[Dict[str, Any]]:
+        sql, params, where = "SELECT * FROM xvc_discovered", [], []   # type: ignore[var-annotated]
+        if src_vc:
+            where.append("src_vc=?")
+            params.append(src_vc)
+        if selected is not None:
+            where.append("selected=?")
+            params.append(1 if selected else 0)
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        out = []
+        for r in self.conn.execute(sql + " ORDER BY name COLLATE NOCASE", params).fetchall():
+            d = dict(r)
+            d["networks"] = [n for n in (d.get("networks") or "").split(",") if n]
+            out.append(d)
+        return out
+
+    def set_xvc_selected(self, src_vc: str, morefs: Sequence[str], selected: bool) -> int:
+        cur = self.conn.executemany("UPDATE xvc_discovered SET selected=? WHERE src_vc=? AND moref=?",
+                                    [(1 if selected else 0, src_vc, m) for m in morefs])
+        self.conn.commit()
+        return cur.rowcount if cur.rowcount is not None else 0
 
     def get_migration(self, mig_id: int) -> Optional[Dict[str, Any]]:
         row = self.conn.execute("SELECT * FROM migrations WHERE id=?", (mig_id,)).fetchone()

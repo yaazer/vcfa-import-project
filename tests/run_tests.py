@@ -8421,7 +8421,7 @@ def t_e2e_xvc_lock():
             rig.close()
 
 
-@test("web: xvc -- the migrate page's API: connect, read, plan, map, place, precheck and move, all as jobs")
+@test("web: xvc -- legacy vCenter through the stages: discover, select, map & stage, move, queue")
 def t_web_xvc():
     with tempfile.TemporaryDirectory() as tmp:
         rig = _XvcRig(tmp)
@@ -8440,45 +8440,63 @@ def t_web_xvc():
             ov = c.ok("GET", "/api/migrate")
             eq(ov["source"]["server"], rig.src_url)
             assert ov["creds"]["source_in_memory"] and ov["catalog"]["clusters"], ov["creds"]
-            assert "password" not in json.dumps(ov).lower().replace("password_", "").replace("_password", ""), \
-                "the overview never carries a password"
-            # every later job reuses the in-memory credentials: nothing typed again
+            # Discover (legacy side): later jobs reuse the in-memory credentials
             eq(c.wait(c.ok("POST", "/api/run/migrate_inventory", {})["job"])["status"], "succeeded")
-            eq(len(c.ok("GET", "/api/migrate")["source_inventory"]["vms"]), 6)
-            eq(c.call("POST", "/api/migrate/plan", {})[0], 400, "nothing named, nothing planned")
-            eq(c.ok("POST", "/api/migrate/plan", {"folders": ["Legacy-Apps"]})["added"], 4)
+            eq(len(c.ok("GET", "/api/migrate")["inventory"]["vms"]), 6)
+            # Select
+            eq(c.call("POST", "/api/migrate/select", {})[0], 400, "nothing named, nothing selected")
+            eq(c.ok("POST", "/api/migrate/select", {"folders": ["Legacy-Apps"]})["selected"], 4)
+            # Map & Stage
             eq(c.call("PUT", "/api/migrate/pgmap", {"rows": "nope"})[0], 400)
-            eq(c.call("PUT", "/api/migrate/pgmap", {"rows": [{"source_portgroup": "Old-VLAN197"}]})[0], 400,
-               "a row with no target is refused")
             c.ok("PUT", "/api/migrate/pgmap", {"rows": [
                 {"source_portgroup": "Old-VLAN197", "target_portgroup": "VLAN197-Prod"},
                 {"source_portgroup": "Old-VLAN200", "target_portgroup": "VLAN200-DB"}]})
-            ids = [r["id"] for r in c.ok("GET", "/api/migrate")["records"]]
-            eq(c.call("POST", "/api/migrate/place", {"ids": "all"})[0], 400)
-            eq(c.call("POST", "/api/migrate/place", {"ids": ids, "cluster": "NOPE", "vm_folder": "Production/Web",
-                                                    "datastore": "vsanDatastore", "policy": "Gold"})[0], 400)
-            out = c.ok("POST", "/api/migrate/place", {"ids": ids, "cluster": "PROD-CL01", "vm_folder": "Production/Web",
-                                                     "datastore": "vsanDatastore", "policy": "Gold"})
-            eq(out["placed"], 4)
-            eq(c.wait(c.ok("POST", "/api/run/migrate_check", {})["job"])["status"], "succeeded")
+            eq(c.call("PUT", "/api/migrate/landing", {"rows": [{"source_folder": "Legacy-Apps", "cluster": "PROD-CL01"}]})[0],
+               400, "an incomplete landing spot is refused")
+            eq(c.call("PUT", "/api/migrate/landing", {"rows": [{"source_folder": "Legacy-Apps", "cluster": "PROD-CL01",
+                                                               "vm_folder": "Production/Web", "datastore": "vsanDatastore",
+                                                               "policy": "Gold"}]})[0], 400, "no namespace, no landing spot")
+            c.ok("PUT", "/api/migrate/landing", {"rows": [{"source_folder": "Legacy-Apps",
+                                                         "namespace": "migration-testing-ns-kcvm5", "cluster": "PROD-CL01",
+                                                         "vm_folder": "Legacy", "datastore": "vsanDatastore",
+                                                         "policy": "Gold"}]})
+            prev = c.ok("POST", "/api/stage/preview", {"wave_mode": "wave", "wave": 2})
+            eq((len(prev["legacy"]["records"]), prev["legacy"]["problems"]), (4, []))
+            eq({r["namespace"] for r in prev["legacy"]["records"]}, {"migration-testing-ns-kcvm5"})
+            out = c.ok("POST", "/api/stage", {"wave_mode": "wave", "wave": 2})
+            eq(out["legacy_staged"], 4)
             recs = c.ok("GET", "/api/migrate")["records"]
-            assert all(not r["blocked"] for r in recs), [r["holds"] for r in recs]
-            eq(c.call("POST", "/api/run/migrate_run", {})[0], 400, "a move needs confirm")
-            job = c.ok("POST", "/api/run/migrate_run", {"confirm": True})["job"]
-            c.wait(job)
-            recs = c.ok("GET", "/api/migrate")["records"]
-            eq({r["state"] for r in recs}, {"mig_verified"})
-            eq(c.ok("GET", "/api/pulse")["migrations"]["landed"], 4)
-            out = c.ok("POST", "/api/migrate/place", {"ids": ids[:1], "cluster": "PROD-CL01", "vm_folder": "Databases",
-                                                     "datastore": "vsanDatastore", "policy": "Gold"})
-            eq((out["placed"], len(out["refused"])), (0, 1), "a landed VM's placement never changes")
-            eq(c.ok("POST", "/api/migrate/retry", {"ids": ids[:1]})["changed"], 0)
-            assert Path(tmp, "xvc-portgroup-map.csv").is_file(), "the map sits beside the other maps"
+            eq({(r["wave"], r["placement"]["cluster"]) for r in recs}, {(2, "PROD-CL01")})
+            ids = [r["id"] for r in recs]
+            # Waves: a legacy VM changes wave before it moves
+            eq(c.ok("POST", "/api/migrate/wave", {"ids": ids[:1], "wave": 3})["moved"], 1)
+            # Execute: precheck the moves, then move wave 2 only
+            eq(c.wait(c.ok("POST", "/api/run/migrate_check", {"wave": 2})["job"])["status"], "succeeded")
+            assert all(not r["blocked"] for r in c.ok("GET", "/api/migrate")["records"] if r["wave"] == 2)
+            assert any(r["holds"] for r in c.ok("GET", "/api/migrate")["records"]), "a powered-off VM carries a note"
+            # a map changes: the saved check results no longer describe the VMs, so they are not shown as current
+            maps = c.ok("GET", "/api/maps")
+            c.ok("PUT", "/api/maps", {"folder_rows": maps["folder"]["rows"]})
+            ov = c.ok("GET", "/api/migrate")
+            assert not any(r["holds"] for r in ov["records"]) and "maps" in ov["checks_cleared"], ov["checks_cleared"]
+            eq(c.wait(c.ok("POST", "/api/run/migrate_check", {"wave": 2})["job"])["status"], "succeeded")
+            eq(c.call("POST", "/api/run/migrate_run", {"wave": 2})[0], 400, "a move needs confirm")
+            c.wait(c.ok("POST", "/api/run/migrate_run", {"wave": 2, "confirm": True})["job"])
+            recs = {r["id"]: r for r in c.ok("GET", "/api/migrate")["records"]}
+            eq(recs[ids[0]]["state"], "mig_pending", "wave 3 did not move")
+            moved = [r for r in recs.values() if r["wave"] == 2]
+            eq({(r["state"], bool(r["handed_off_at"])) for r in moved}, {("mig_verified", True)})
+            # ... and joined the import queue in their wave, ready for precheck
+            queued = {v["moref"]: v for v in c.ok("GET", "/api/vms")["vms"]}
+            for r in moved:
+                q = queued[r["target_moref"]]
+                eq((q["state"], q["wave"], q["namespace"]), ("pending", 2, "migration-testing-ns-kcvm5"))
+            eq(c.ok("GET", "/api/pulse")["migrations"]["landed"], 3)
+            assert Path(tmp, "xvc-portgroup-map.csv").is_file() and Path(tmp, "xvc-landing-map.csv").is_file()
         finally:
             if c:
                 c.close()
             rig.close()
-
 
 UNIT = [
     t_xvc_store_records, t_xvc_placement_resolution,

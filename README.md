@@ -68,8 +68,8 @@ execute, then follow progress and triage failures. It is the same engine,
 state database and ledger as the CLI. The two can be used interchangeably on
 one workspace, and a batch started from either shows up in both.
 
-**Layout.** The sidebar leads with the five stages as a vertical stepper,
-Discover → Select VMs → Map & Stage → Waves → Execute:
+**Layout.** The sidebar leads with the six stages as a vertical stepper,
+Discover → Select VMs → Map & Stage → Waves → Execute → Validate:
 - A tick marks each stage that is done.
 - A line under each stage says where it stands, such as *75 selected* or
   *48 of 75 committed*.
@@ -869,17 +869,20 @@ it never touches batches it did not create.
 > **Not yet run against a real vCenter.** Everything below was built and tested against simulated
 > vCenters. Try it on a throwaway VM first; CLAUDE.md lists what still has to be confirmed in a lab.
 
-In the console it is the **vMotion from vCenter** page (sidebar, *Before import*): one column worked
-top to bottom -- connect both vCenters and pin the VCF vCenter's certificate, read the legacy VMs and
-tick the ones to move, map their portgroups, choose where they land, precheck, move. Every read and
-move runs as a job in the Activity pane; passwords typed there stay in the console's memory only. The
-CLI below does the same through the same engine, on the same workspace.
+In the console the legacy vCenter is simply a second source, worked through the same stages:
 
-When the VMs to import still live on a **legacy vSphere 8.0 Update 1 (or later) vCenter**, `migrate` moves
-them onto the VCF vCenter first with a cross-vCenter vMotion (Advanced Cross vCenter vMotion: the two
-vCenters do not need to share SSO). Every move changes compute, storage and network. Once a VM has
-landed, the normal pipeline takes it from there: `discover` finds it on the VCF vCenter, then select,
-stage, precheck and import as usual.
+| Stage | Legacy vCenter |
+|---|---|
+| **Discover** | *Legacy vCenter* section: connect it, pin the VCF vCenter's certificate, read its VMs |
+| **Select VMs** | switch to *Legacy vCenter* and tick VMs (or whole folders) to move |
+| **Map & Stage** | *Legacy folders → landing spot* (cluster, pool, host, VCF folder, datastore, policy) and *Legacy portgroups → VCF portgroups*; Stage gives each VM its landing spot, namespace (folder map on the landing folder) and wave |
+| **Waves** | each wave shows the VMs it still has to move; *Change wave* moves them |
+| **Execute** | *Move from the legacy vCenter*, per wave, before precheck: check, dry run, move. Moved VMs that pass their checks join the import queue in their wave, pending precheck |
+| **Validate** | the checks after the move, and post-import verification |
+
+Every read and move runs as a job in the Activity pane; passwords typed on Discover stay in the console's
+memory only. The CLI does the same through the same engine, on the same workspace (`stage` stages the
+selected legacy VMs too):
 
 ```bash
 export VCFA_VC_SERVER=vcf-vc.example.local VCFA_VC_USER=administrator@vsphere.local     # the VCF vCenter
@@ -889,19 +892,24 @@ export VCFA_XVC_SOURCE=old-vc.example.local VCFA_XVC_SOURCE_USER=administrator@l
 vcfa-import -c cfg.toml migrate connect                       # prints the VCF vCenter's thumbprint
 vcfa-import -c cfg.toml migrate connect --accept-thumbprint AB:CD:...   # after you compared it
 vcfa-import -c cfg.toml migrate targets                       # clusters, pools, folders, datastores, portgroups, policies
-vcfa-import -c cfg.toml migrate plan --folder Legacy-Apps     # which source VMs move
-vcfa-import -c cfg.toml migrate place --folder Legacy-Apps \
-    --cluster PROD-CL01 --vm-folder Migration/Wave1 --datastore vsanDatastore --policy Gold
-vcfa-import -c cfg.toml migrate check                         # every precheck, incl. vCenter's own; moves nothing
-vcfa-import -c cfg.toml migrate run --yes                     # move, then verify each landed VM
-vcfa-import -c cfg.toml migrate status                        # new VCF morefs, and how far each got in the import
-vcfa-import -c cfg.toml discover                              # the landed VMs join the import pipeline
+vcfa-import -c cfg.toml migrate inventory                     # read the legacy VMs
+vcfa-import -c cfg.toml migrate select --folder Legacy-Apps    # which of them move
+# xvc-landing-map.csv next to the config: source_folder,namespace,cluster,pool,host,vm_folder,datastore,policy
+vcfa-import -c cfg.toml stage --folder-map folder-map.csv      # landing spot, namespace and wave (and the VCF VMs)
+vcfa-import -c cfg.toml migrate check --wave 1                 # every precheck, incl. vCenter's own; moves nothing
+vcfa-import -c cfg.toml migrate run --wave 1 --yes             # move, verify, and put them in the import queue
+vcfa-import -c cfg.toml migrate status                         # new VCF morefs, and how far each got in the import
+vcfa-import -c cfg.toml precheck -y --wave 1                   # then the ordinary pipeline
 ```
 
-**Where a VM lands** is chosen per folder, per name or per record with `migrate place`: cluster, resource
-pool (default `Resources`), VM folder, optional host (needed when the cluster's DRS is off), one datastore
-and one storage policy for the VM home and every disk. Names are checked against what `migrate targets`
-read; an unknown or ambiguous name is refused.
+**Where a VM lands** comes from the landing map, per legacy folder (most specific folder wins, `/` covers
+everything). It starts with the **destination namespace** -- the VCF Automation namespace the VM will be
+imported into, chosen before the move because the storage policy it lands on must be one that namespace
+offers -- then cluster, resource pool (default `Resources`), optional host (needed when the cluster's DRS
+is off), VCF VM folder, one datastore and one storage policy for the VM home and every disk. A VM with no
+destination namespace is never moved. Names are
+checked against what `migrate targets` read; an unknown or ambiguous name is refused. `migrate place`
+overrides it for single VMs.
 
 **Networks** move through `xvc-portgroup-map.csv` next to the config (`source_portgroup,target_portgroup
 [,target_switch]`, globs allowed). Every adapter must map to a VCF distributed portgroup. The target

@@ -108,7 +108,7 @@ def main() -> int:
     ap.add_argument("--no-open", action="store_true", help="do not open a browser")
     ap.add_argument("--xvc", type=int, default=0, metavar="N",
                     help="also start a legacy vSphere 8 vCenter with N VMs, linked to the VCF one, for the "
-                         "vMotion from vCenter page (pre-filled; you connect it)")
+                         "legacy-vCenter source on Discover (pre-filled; you connect it)")
     args = ap.parse_args()
 
     try:
@@ -166,11 +166,11 @@ def main() -> int:
     print("  workspace     : {}{}".format(workdir, "" if fresh else " (reused)"))
     print("  fake vCenter  : http://127.0.0.1:{} with {} VMs".format(vc_port, args.vms))
     if args.xvc:
-        print("  legacy vCenter: http://127.0.0.1:{} with {} VMs (vSphere 8, registered as the migrate source)"
+        print("  legacy vCenter: http://127.0.0.1:{} with {} VMs (vSphere 8; connect it on Discover)"
               .format(legacy_port, args.xvc))
         print("  VCF thumbprint: {}  (the fakes speak plain HTTP: paste this to pin)".format(
             fake_vcenter.THUMBPRINT["vcf"]))
-        print("  migrate page  : sidebar > Before import > vMotion from vCenter")
+        print("  legacy VMs    : Discover > Legacy vCenter, then Select (Legacy vCenter), Map & Stage, Execute")
     print("  fake operator : scenario '{}'".format(args.scenario))
     print("")
     cfg = Config.load("cfg.toml")
@@ -190,6 +190,7 @@ def xvc_demo_setup(workdir: Path, vc_port: int, legacy_port: int) -> None:
     os.environ.update(VCFA_XVC_SOURCE="http://127.0.0.1:{}".format(legacy_port),
                       VCFA_XVC_SOURCE_USER=fake_vcenter.LEGACY_USER,
                       VCFA_XVC_SOURCE_PASSWORD=fake_vcenter.LEGACY_PASSWORD,
+                      VCFA_DEMO_THUMBPRINT=fake_vcenter.THUMBPRINT["vcf"],
                       # one VM the prechecks must hold back, so a review sees a held VM too
                       FAKE_VC_XVC_ODD=os.environ.get("FAKE_VC_XVC_ODD", "leg-db-004:rdm"))
 

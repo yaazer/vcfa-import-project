@@ -497,15 +497,48 @@ def cmd_select(args) -> int:
     return 0
 
 
+def _stage_legacy_cli(cfg, store, folder_mapping, wave=None, dry_run=False) -> int:
+    """Stage the legacy VMs selected to move (cross-vCenter vMotion); the same call the console's Stage makes."""
+    from . import xvc
+    path = xvc.default_landing_map_path(cfg)
+    pg_path = xvc.default_pg_map_path(cfg)
+    out = xvc.stage_legacy(store, xvc.landing_from_rows(xvc.read_landing_rows(path), where=path), folder_mapping,
+                           wave=wave, dry_run=dry_run,
+                           pg_map=xvc.pg_map_from_rows(xvc.read_pg_map_rows(pg_path), where=pg_path))
+    if not out["records"]:
+        return 0
+    log("legacy VMs to move from {}:".format((store.get_meta(xvc.META_SOURCE) or {}).get("server")))
+    for r in out["records"]:
+        p = r["placement"] or {}
+        log("  {:<28} wave {:<3} {:<28} -> {}".format(r["vm_name"], r["wave"], r["namespace"] or "(no namespace)",
+                                                     "{} / {} on {} ({})".format(p.get("cluster"), p.get("folder"),
+                                                                                 p.get("datastore"), p.get("policy"))
+                                                     if p else "no landing spot"))
+    for problem in out["problems"]:
+        log("  ! " + problem)
+    if out["unlanded"]:
+        log("legacy folders with no entry in {}:".format(path))
+        for folder, count in sorted(out["unlanded"].items()):
+            log("  {:<44} {} VM(s)".format(folder, count))
+    log("staged {} legacy VM(s) to move{}".format(out["staged"], " (dry run)" if dry_run else ""))
+    log("")
+    return len(out["records"])
+
+
 def cmd_stage(args) -> int:
     cfg, store, _kube, _engine = _open(args)
     rows = store.query_discovered(selected=True)
+    folder_mapping = load_folder_map(args.folder_map) if args.folder_map else {}
+    # legacy VMs land in VCF folders: their namespace comes from the folder map (the console's file by default)
+    default_fm = (Path(cfg.source_path).parent if cfg.source_path else Path(".")) / "folder-map.csv"
+    legacy_fm = folder_mapping or (load_folder_map(str(default_fm)) if default_fm.is_file() else {})
+    legacy = _stage_legacy_cli(cfg, store, legacy_fm, dry_run=bool(args.out))
     if not rows:
-        log("no VMs are selected -- use `pick` or `select` first")
+        if not legacy:
+            log("no VMs are selected -- use `pick` or `select` first")
         return 0
 
     mapping = load_network_map(args.map) if args.map else {}
-    folder_mapping = load_folder_map(args.folder_map) if args.folder_map else {}
     tag_mapping = load_tag_map(args.tag_map) if args.tag_map else {}
     result = stage(rows, cfg, mapping=mapping, folder_mapping=folder_mapping,
                    default_namespace=args.default_namespace, tag_mapping=tag_mapping)
@@ -1642,6 +1675,12 @@ def _xvc_maps(args, cfg) -> tuple:
     return folder_map, network_map, pg_map, pg_path
 
 
+def _xvc_landing(cfg):
+    from . import xvc
+    path = xvc.default_landing_map_path(cfg)
+    return xvc.landing_from_rows(xvc.read_landing_rows(path), where=path)
+
+
 def _xvc_migrator(args, cfg, store):
     from . import xvc
     src = xvc.source_creds(store, args.source, args.source_user)
@@ -1702,14 +1741,46 @@ def cmd_migrate(args) -> int:
             rest = VCenterClient(src.server, src.user, src.password, insecure=args.insecure,
                                  timeout=args.timeout, log=log)
             rest.connect()
+            folder_map, _nm, _pg, _p = _xvc_maps(args, cfg)
             try:
                 xvc.plan(store, rest, store.get_meta(xvc.META_SOURCE)["server"], folders=args.folder or [],
-                         names=args.name or [], morefs=args.moref or [], log=log)
+                         names=args.name or [], morefs=args.moref or [], landing=_xvc_landing(cfg),
+                         folder_map=folder_map, log=log)
             finally:
                 rest.close()
             for line in xvc.plan_lines(store):
                 log(line)
             return 0
+        if action == "inventory":
+            src = xvc.source_creds(store, args.source, args.source_user)
+            server = xvc._registered_source(store)
+            rest = VCenterClient(src.server, src.user, src.password, insecure=args.insecure,
+                                 timeout=args.timeout, log=log)
+            rest.connect()
+            try:
+                xvc.read_source_inventory(store, rest, server, log=log)
+            finally:
+                rest.close()
+            return 0
+        if action == "select":
+            xvc.select_legacy(store, folders=args.folder or [], names=args.name or [], morefs=args.moref or [],
+                              selected=not args.deselect, log=log)
+            return 0
+        if action == "stage":
+            folder_map, _nm, _pg, _p = _xvc_maps(args, cfg)
+            _stage_legacy_cli(cfg, store, folder_map, wave=args.wave, dry_run=args.dry_run)
+            return 0
+        if action == "handoff":
+            tgt = xvc.target_creds(store, args.target, args.target_user)
+            folder_map, network_map, _pg, _p = _xvc_maps(args, cfg)
+            rest = VCenterClient(tgt.server, tgt.user, tgt.password, insecure=args.insecure, timeout=args.timeout, log=log)
+            rest.connect()
+            try:
+                out = xvc.hand_off(store, cfg, rest, folder_map=folder_map, network_map=network_map, log=log)
+            finally:
+                rest.close()
+            log("{} VM(s) joined the import queue".format(out["handed_off"]))
+            return 0 if not out["problems"] else 4
         if action == "place":
             recs = xvc.select_records(store, ids=args.id or [], names=args.name or [], folders=args.folder or [])
             if not (args.id or args.name or args.folder or args.all):
@@ -1727,6 +1798,8 @@ def cmd_migrate(args) -> int:
         if action in ("check", "run"):
             recs = xvc.select_records(store, ids=args.id or [], names=args.name or [], folders=args.folder or [],
                                       states=[st.M_PENDING])
+            if args.wave:
+                recs = [r for r in recs if int(r.get("wave") or 0) == args.wave]
             if action == "run" and not (args.yes or args.dry_run):
                 raise xvc.XvcError("`migrate run` moves VMs between vCenters: add --yes (or --dry-run to see the plan)")
             if action == "check":
@@ -1743,15 +1816,17 @@ def cmd_migrate(args) -> int:
             try:
                 with _xvc_migrator(args, cfg, store) as mig:
                     summary = mig.run(recs, limit=args.limit or 0, dry_run=args.dry_run)
+                    if not args.dry_run and summary["verified"]:
+                        folder_map, network_map, _pg, _p = _xvc_maps(args, cfg)
+                        xvc.hand_off(store, cfg, mig.trest, folder_map=folder_map, network_map=network_map, log=log)
             finally:
                 if lock:
                     lock.__exit__(None, None, None)
             log("")
             log("submitted {submitted}, landed {landed}, verified {verified}, failed checks after landing "
                 "{post_failed}, did not move {failed}, held back {held}, unconfirmed {unknown}".format(**summary))
-            if summary["landed"]:
-                log("Next: `discover` on the VCF vCenter picks up the landed VMs; `migrate status` lists their "
-                    "new morefs")
+            if summary["verified"]:
+                log("Next: the moved VMs are in the import queue in their wave -- precheck and import them")
             return 0 if not (summary["failed"] or summary["post_failed"] or summary["unknown"]) else 4
         if action == "reconcile":
             with service.WorkspaceLock(cfg, "`migrate reconcile` from the CLI"):
@@ -1764,6 +1839,8 @@ def cmd_migrate(args) -> int:
             with _xvc_migrator(args, cfg, store) as mig:
                 for r in recs:
                     mig.post_check(r)
+                folder_map, network_map, _pg, _p = _xvc_maps(args, cfg)
+                xvc.hand_off(store, cfg, mig.trest, folder_map=folder_map, network_map=network_map, log=log)
             return 0
         if action in ("skip", "retry"):
             recs = xvc.select_records(store, ids=args.id or [], names=args.name or [], folders=args.folder or [])
@@ -1913,11 +1990,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = add("migrate", cmd_migrate,
              "cross-vCenter vMotion from a legacy vSphere 8.0U1+ vCenter onto the VCF vCenter")
-    sp.add_argument("action", choices=["connect", "targets", "plan", "place", "check", "run", "status",
-                                       "reconcile", "verify", "skip", "retry"],
-                    help="connect: register the source and pin the VCF vCenter; targets: list where VMs can land; "
-                         "plan: pick source VMs; place: choose their destination; check: prechecks only; run: move; "
-                         "status; reconcile: settle moves after a crash; verify: re-check landed VMs; skip / retry")
+    sp.add_argument("action", choices=["connect", "targets", "inventory", "select", "stage", "plan", "place", "check",
+                                       "run", "handoff", "status", "reconcile", "verify", "skip", "retry"],
+                    help="connect: register the legacy vCenter and pin the VCF one; targets: where VMs can land; "
+                         "inventory: read the legacy VMs; select (--deselect): choose VMs to move; stage: give them "
+                         "landing spot, namespace and wave (xvc-landing-map.csv; `stage` does it too); plan: "
+                         "inventory+select+stage in one; place: override a landing spot; check: prechecks only; "
+                         "run (--wave N): move, then hand the verified VMs to the import queue; handoff; status; "
+                         "reconcile: settle moves after a crash; verify: re-check landed VMs; skip / retry")
+    sp.add_argument("--deselect", action="store_true", help="select: untick instead")
+    sp.add_argument("--wave", type=int, help="run/check: only this wave; stage: put them in this wave")
     sp.add_argument("--source", help="legacy vCenter (or set VCFA_XVC_SOURCE)")
     sp.add_argument("--source-user", help="legacy vCenter user (or VCFA_XVC_SOURCE_USER); password from "
                                           "VCFA_XVC_SOURCE_PASSWORD, `auth save`, or the prompt")
