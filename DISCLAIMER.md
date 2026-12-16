@@ -336,4 +336,4 @@ the terms that come with that version.
 
 ---
 
-*Disclaimer version 1.0. Applies to vcfa-import 1.1.1 and later.*
+*Disclaimer version 2.4.0. Applies to vcfa-import 2.4.0 and later.*
