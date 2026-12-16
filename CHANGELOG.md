@@ -7,7 +7,7 @@ versions are tagged on the commit where that milestone's work completed; checkin
 out an old tag still reports whatever `--version` said at that commit (the in-code
 version only starts moving with the 2.4.0 commit).
 
-## [Unreleased] - feature/cross-vcenter-vmotion
+## [2.5.0] - 2026-12-16
 ### Added
 - A legacy vSphere 8.0U1+ vCenter as a second source inside the six stages: connect and read it on
   Discover, select its VMs, give them a landing spot (destination namespace first), portgroups and a
@@ -16,7 +16,7 @@ version only starts moving with the 2.4.0 commit).
   off; failures power it back on. Concurrent moves with per-host and per-datastore limits, measured
   throughput and wave estimates. A sixth stage, Validate.
 ### Changed
-- Terms of use: version 2.4.0 (was 1.0), to match the tool. The text is otherwise unchanged; everyone
+- Terms of use: version 2.5.0 (was 1.0), to match the tool. The text is otherwise unchanged; everyone
   accepts again once.
 
 ## [2.4.0] - 2026-11-26
