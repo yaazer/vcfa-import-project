@@ -228,6 +228,10 @@ Read `README.md` for usage and `LAB-GUIDE.md` for the lab runbook.
     at Stage (versions cached: `xvc_source_switches` at inventory read, `switch_version` per catalog portgroup) and at
     precheck (read live): older target switch = `mig_vds_downgrade` (block); powered-on + Move + versions differ =
     `mig_vds_live` (warn). Unread versions say nothing -- it is advice, the vMotion's own check still runs.
+  - **Concurrency** (user, 2026-12-16): `xvc_parallel` 1-8 (default 4), `xvc_max_per_source_host` and
+    `xvc_max_per_datastore` (default 2), all workspace settings. `Migrator._next_ready` picks the first queued VM whose
+    legacy host (runtime read, cached; unread = no host limit) and target datastore are under their limits. Each landing
+    stores `copy_min`/`gb_per_min`/`downtime_min` in its plan (`_measure`, once); `xvc.wave_estimate` is advice only.
   - **Hand-off is automatic and idempotent**: after a move (and after `verify`) every `mig_verified` VM without
     `handed_off_at` is read on the VCF vCenter alone, selected with its staged namespace/wave and staged into the
     queue; precheck and import are never started for it.

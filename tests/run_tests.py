@@ -8617,8 +8617,60 @@ def t_xvc_vds_versions():
             rig.close()
 
 
+@test("xvc: moves run up to xvc_parallel at once but never past the per-legacy-host and per-datastore limits; "
+      "each landing records its rate and downtime, and a wave is estimated from them")
+def t_xvc_concurrency_and_throughput():
+    import time as _t
+    from vcfaimport import state as st_mod, xvc
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = Config.from_dict({"workdir": tmp, "xvc_parallel": 8, "xvc_max_per_source_host": 2,
+                                "xvc_max_per_datastore": 3})
+        cfg.validate()
+        try:
+            Config.from_dict({"workdir": tmp, "xvc_parallel": 9}).validate()
+            raise AssertionError("xvc_parallel 9 accepted")
+        except Exception as exc:          # noqa: BLE001
+            assert "between 1 and 8" in str(exc), exc
+        store = st_mod.Store(str(Path(tmp, "s.db")))
+        store.set_meta(xvc.META_PIN, {"server": "vcf", "instance_uuid": "u"})
+        store.set_meta(xvc.META_CATALOG, {"clusters": {}})
+        creds = xvc.Creds("http://127.0.0.1:1", "u", "p")
+        mig = xvc.Migrator(store, cfg, src=creds, tgt=creds, locator=creds, log=lambda m: None)
+        hosts = {"vm-1": "host-a", "vm-2": "host-a", "vm-3": "host-a", "vm-4": "host-b", "vm-5": "host-b", "vm-6": ""}
+        mig._src_host = lambda rec: hosts[rec["src_moref"]]
+        mig._queue = [{"src_moref": m, "placement": {"datastore_id": "ds-1" if m != "vm-6" else "ds-2"}}
+                      for m in sorted(hosts)]
+        picked = []
+        while True:
+            rec = mig._next_ready()
+            if rec is None:
+                break
+            picked.append(rec["src_moref"])
+            mig._in_flight.append({"host": rec["_host"], "datastore": rec["_datastore"]})
+        # ds-1 takes 3: vm-1, vm-2 (host-a full at 2), then vm-4 (host-b); vm-6 on ds-2 with an unread host goes too
+        eq(picked, ["vm-1", "vm-2", "vm-4", "vm-6"])
+        eq([r["src_moref"] for r in mig._queue], ["vm-3", "vm-5"], "they wait for a free host and datastore")
+        # a landing records rate and downtime
+        plan = {"t_start": _t.time() - 300, "t_off": _t.time() - 120, "need_gb": 20, "mode": "clone", "src_was_on": True}
+        m = mig._measure({"plan": plan})
+        assert 1.9 < m["copy_min"] < 2.1 and 9 < m["gb_per_min"] < 11 and 1.9 < m["downtime_min"] < 2.1, m
+        eq(mig._measure({"plan": m}), m, "measured once")
+        # the estimate uses what landed
+        store.upsert_xvc_discovered("old", [{"moref": "vm-%d" % i, "name": "v%d" % i, "disks_gb": 40} for i in range(1, 6)])
+        for i in range(1, 6):
+            rec, _c = store.upsert_migration("old", "vm-%d" % i, "v%d" % i, "u%d" % i)
+            store.set_mig_stage(rec["id"], {"mode": "clone"}, 1, "ns")
+        done = store.query_migrations()[0]
+        store.set_mig_state(done["id"], st_mod.M_VERIFIED, plan=dict(m))
+        est = xvc.wave_estimate(store, cfg, 1)
+        eq((est["measured"], est["vms"], est["gb"]), (1, 4, 160.0))
+        assert 3.5 < est["minutes"] < 4.5, est            # 160 GB / (10 GB/min x 4 at once)
+        assert 3.5 < est["clone_downtime_min"] < 4.5, est  # the largest clone: 40 GB at 10 GB/min
+        store.close()
+
+
 UNIT = [
-    t_web_code_changed, t_xvc_store_records, t_xvc_placement_resolution,
+    t_web_code_changed, t_xvc_concurrency_and_throughput, t_xvc_store_records, t_xvc_placement_resolution,
     t_terms_cli, t_terms_prompt_and_missing, t_terms_console,
     t_store_clear_campaign,
     t_activity_now, t_activity_timeline, t_web_activity,

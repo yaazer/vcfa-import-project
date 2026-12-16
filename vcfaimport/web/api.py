@@ -948,10 +948,17 @@ class WebApp:
                         "target_env": bool(os.environ.get(ENV_PASSWORD)),
                         "source_server": src.get("server") or os.environ.get(xvc.ENV_SOURCE_SERVER, ""),
                         "source_user": src.get("user") or os.environ.get(xvc.ENV_SOURCE_USER, "")}
-        out["settings"] = {k: getattr(self.cfg, k) for k in ("xvc_parallel", "xvc_poll_interval_seconds",
+        out["settings"] = {k: getattr(self.cfg, k) for k in ("xvc_parallel", "xvc_max_per_source_host",
+                                                             "xvc_max_per_datastore", "xvc_poll_interval_seconds",
                                                              "xvc_task_timeout_minutes", "xvc_ds_headroom_pct",
                                                              "xvc_compliance_retries", "xvc_compliance_retry_seconds")}
         return out
+
+    def migrate_estimate(self, q, body) -> Dict[str, Any]:
+        """Measured copy rate and clone downtime so far, and what the VMs still to move (one wave, or all) would take."""
+        from .. import xvc
+        with self.lock:
+            return xvc.wave_estimate(self.store, self.cfg, _int(q.get("wave"), minimum=1))
 
     def migrate_thumbprint(self, q, body) -> Dict[str, Any]:
         """The VCF vCenter's certificate thumbprints, for the operator to compare before pinning."""
@@ -2310,6 +2317,7 @@ ROUTES: List[Tuple[str, "re.Pattern[str]", str]] = [
                  r"migrate_check|migrate_run|migrate_reconcile|migrate_verify)", "run_job"),
         ("GET", r"/api/migrate", "migrate_overview"),
         ("POST", r"/api/migrate/thumbprint", "migrate_thumbprint"),
+        ("GET", r"/api/migrate/estimate", "migrate_estimate"),
         ("PUT", r"/api/migrate/pgmap", "migrate_pgmap_put"),
         ("POST", r"/api/migrate/select", "migrate_select"),
         ("PUT", r"/api/migrate/landing", "migrate_landing_put"),

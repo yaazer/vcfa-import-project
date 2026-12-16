@@ -950,7 +950,14 @@ both vCenters. A VM it cannot place with certainty stays `mig_migrating` until `
 also settles moves after a crash or a closed terminal. Ctrl-C once stops new moves and follows the running
 ones to the end; a move is never cancelled automatically.
 
-Settings (`[xvc]` in the config): `xvc_parallel` (1 or 2 moves at once), `xvc_poll_interval_seconds`,
+**How many at once.** `xvc_parallel` moves or clones run together (1-8, default 4), never more than
+`xvc_max_per_source_host` reading from one legacy ESXi host or `xvc_max_per_datastore` writing to one VCF
+datastore (default 2 each); a VM whose host or datastore is busy waits for the next free slot. All three are
+on the console's Settings page (*Legacy vCenter*). Every move records its copy time, GB/min and -- for a clone
+of a running VM -- its downtime; Execute shows the medians and estimates the wave still to move from them.
+Copies that share a link slow each other: start low and raise it while the per-copy rate holds.
+
+Settings (`[xvc]` in the config): `xvc_parallel`, `xvc_max_per_source_host`, `xvc_max_per_datastore`, `xvc_poll_interval_seconds`,
 `xvc_task_timeout_minutes` (reported only), `xvc_ds_headroom_pct`, `xvc_compliance_retries`,
 `xvc_compliance_retry_seconds`.
 

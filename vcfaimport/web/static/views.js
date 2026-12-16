@@ -1484,6 +1484,7 @@ VIEWS.execute = view({
   async load(v) {
     const [o, jobs, vms] = await Promise.all([GET('/api/overview'), GET('/api/jobs'), v.folders ? null : GET('/api/vms'), xLoad(v)]);
     if (v.xwave === undefined) v.xwave = v.opt.waves.size === 1 ? [...v.opt.waves][0] : null;
+    v.xest = xOn(v) ? await GET('/api/migrate/estimate' + (v.xwave ? '?wave=' + v.xwave : '')) : null;
     v.o = o;
     S.waves = o.waves.map((w) => w.wave);
     if (vms) v.folders = uniq(vms.vms.map((x) => x.folder)).sort();
@@ -2339,7 +2340,11 @@ const X_ACT = {
     v.xlDirty = true; v.render(); if (v === VIEWS.stage) runPreview(v);
   },
   // Execute / Validate
-  xWave(t, e, v) { v.xwave = t.dataset.w === 'all' ? null : +t.dataset.w; v.render(); },
+  async xWave(t, e, v) {
+    v.xwave = t.dataset.w === 'all' ? null : +t.dataset.w;
+    v.xest = await GET('/api/migrate/estimate' + (v.xwave ? '?wave=' + v.xwave : '')).catch(() => null);
+    v.render();
+  },
   async xCheck(t, e, v) { await startJob('migrate_check', Object.assign(xCredBody(v), { wave: v.xwave })); },
   async xDry(t, e, v) { await startJob('migrate_run', Object.assign(xCredBody(v), { wave: v.xwave, dry_run: true })); },
   async xMove(t, e, v) {
@@ -2641,6 +2646,19 @@ async function xSaveMaps(v) {
 }
 
 // ---- Execute: move legacy VMs, per wave
+// What the moves so far measured, and what the VMs left would take at that rate. Settings sets how many at once.
+function xEstimate(v) {
+  const e = v.xest, st = (v.x || {}).settings || {};
+  if (!e) return '';
+  const limits = html`<b>${n(st.xvc_parallel || e.parallel_setting)}</b> at once, at most <b>${n(st.xvc_max_per_source_host || 2)}</b> per legacy host and <b>${n(st.xvc_max_per_datastore || 2)}</b> per VCF datastore
+    <a role="button" data-act="go" data-to="settings" class="small">change</a> ${tip('xvc_parallel')}`;
+  if (!e.measured) return html`<div class="note info small">${limits}. No copy measured yet: the first moves record their GB/min and clone downtime, and the estimate for the rest appears here.</div>`;
+  const dur = (m) => (m == null ? '?' : m < 1 ? '<1 min' : m < 90 ? Math.round(m) + ' min' : (m / 60).toFixed(1) + ' h');
+  return html`<div class="note info small">${limits}.<br>
+    Measured over ${plural(e.measured, 'copy', 'copies')}: <b>${e.gb_per_min} GB/min</b> per copy${e.downtime_min != null ? html`, clone downtime <b>${dur(e.downtime_min)}</b> (median)` : ''}.
+    ${e.vms ? html`Left ${v.xwave ? 'in ' + waveLabel(v.xwave) : 'to move'}: ${plural(e.vms, 'VM')}, ${n(e.gb)} GB ≈ <b>${dur(e.minutes)}</b> at ${n(Math.min(e.parallel_setting, e.vms))} at once${e.clone_downtime_min != null ? html`; the largest clone is down ≈ <b>${dur(e.clone_downtime_min)}</b>` : ''}.
+      <span class="faint">Copies that share a link slow each other: start low, raise it while the per-copy rate holds.</span>` : 'Nothing left to move here.'}</div>`;
+}
 function xWaveRecs(v) { return (v.x.records || []).filter((r) => v.xwave == null || +r.wave === v.xwave); }
 function xChecks(r) {
   const pc = (r.post_check && r.post_check.checks) || [];
@@ -2672,6 +2690,7 @@ function xMoveCard(v) {
         ? html`Checks below are from <b>${v.x.checked_at}</b>. They are cleared whenever a map changes or VMs are staged again; <i>Check moves</i> re-checks now.`
         : v.x.checks_cleared ? html`Earlier check results were cleared (${v.x.checks_cleared}). <i>Check moves</i> checks them against the current maps.`
         : html`<i>Check moves</i> checks each VM and its destination without moving anything. <i>Move</i> checks again anyway.`}</div>` : ''}
+      ${xEstimate(v)}
       <div class="table-wrap" style="max-height:360px"><table class="t"><thead><tr><th>VM</th><th>Wave</th><th>State</th><th>Lands on</th><th>Checks</th><th></th></tr></thead><tbody>
         ${recs.map((r) => { const pl = r.placement || {}; return html`<tr><td><b>${r.vm_name}</b><div class="tiny faint">${r.src_moref}${r.target_moref ? ' → ' + r.target_moref : ''}</div></td>
           <td>${waveLabel(r.wave)}</td>

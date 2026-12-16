@@ -1146,11 +1146,29 @@ class Migrator:
         return st.M_MIGRATING
 
     # ----------------------------------------------------------------- after the move
+    def _measure(self, rec: Dict[str, Any]) -> Dict[str, Any]:
+        """Add the copy's duration, rate and (clone) downtime to the plan once, at landing."""
+        p = dict(rec.get("plan") or {})
+        if p.get("copy_min") is not None or not p.get("t_start"):
+            return p
+        now = time.time()
+        begin = p.get("t_off") or p["t_start"]
+        p["copy_min"] = round(max(0.0, now - begin) / 60.0, 2)
+        if p.get("need_gb") and p["copy_min"] > 0:
+            p["gb_per_min"] = round(float(p["need_gb"]) / p["copy_min"], 2)
+        if p.get("mode") == "clone" and p.get("src_was_on") and p.get("t_off"):
+            p["downtime_min"] = round(max(0.0, now - float(p["t_off"])) / 60.0, 2)
+        p["parallel"] = len(self._in_flight) + 1
+        return p
+
     def post_check(self, rec: Dict[str, Any], retries: Optional[int] = None,
                    retry_seconds: Optional[float] = None) -> str:
         """Check the landed VM against its plan over REST on the VCF vCenter. Datastore, NICs,
         identity, power and policy are pass/fail; compliance that is still OUT_OF_DATE / UNKNOWN after
         the retries leaves the VM mig_landed (unverified), never failed."""
+        measured = self._measure(rec)
+        if measured != (rec.get("plan") or {}):
+            rec = self.store.set_mig_state(rec["id"], rec["state"], plan=measured)
         plan_ = rec.get("plan") or {}
         new = rec.get("target_moref") or ""
         retries = int(getattr(self.cfg, "xvc_compliance_retries", 6)) if retries is None else retries
@@ -1280,11 +1298,13 @@ class Migrator:
 
     def _clone_submit(self, rec: Dict[str, Any], spec: Dict[str, Any], summary: Dict[str, Any]) -> None:
         was_on = summary.get("power_state") == "poweredOn"
-        rec = self.store.set_mig_state(rec["id"], st.M_MIGRATING, plan=dict(summary, phase="shutdown", src_was_on=was_on),
+        host, datastore = rec.get("_host", ""), rec.get("_datastore", "")
+        rec = self.store.set_mig_state(rec["id"], st.M_MIGRATING, plan=dict(summary, phase="shutdown", src_was_on=was_on,
+                                                                             t_start=time.time()),
                                        target_vc=self.target_server, task_moref="", progress=0, bump_attempts=True,
                                        message="shutting down the original" if was_on else "cloning")
         self.summary["submitted"] += 1
-        item = {"rec": rec, "spec": spec, "phase": "shutdown",
+        item = {"rec": rec, "spec": spec, "phase": "shutdown", "host": host, "datastore": datastore,
                 "deadline": time.monotonic() + float(getattr(self.cfg, "xvc_shutdown_timeout_seconds", 600))}
         if was_on:
             try:
@@ -1300,7 +1320,7 @@ class Migrator:
 
     def _clone_start(self, item: Dict[str, Any]) -> bool:
         rec, spec = item["rec"], item["spec"]
-        plan_ = dict(rec.get("plan") or {}, phase="clone")
+        plan_ = dict(rec.get("plan") or {}, phase="clone", t_off=time.time())
         rec = self.store.set_mig_state(rec["id"], st.M_MIGRATING, plan=plan_, message="cloning")
         try:
             task = moref_value(self.svim.invoke("VirtualMachine", rec["src_moref"], "CloneVM_Task", {
@@ -1480,13 +1500,50 @@ class Migrator:
                          "leave them running)".format(len(self._in_flight)))
         return self.summary
 
+    def _src_host(self, rec: Dict[str, Any]) -> str:
+        """The legacy ESXi host a VM runs on (one runtime read, cached); "" when it cannot be read."""
+        cache = self.__dict__.setdefault("_host_cache", {})
+        if rec["src_moref"] not in cache:
+            try:
+                cache[rec["src_moref"]] = moref_value((self.svim.get("VirtualMachine", rec["src_moref"], "runtime")
+                                                       or {}).get("host")) or ""
+            except VCenterError:
+                cache[rec["src_moref"]] = ""
+        return cache[rec["src_moref"]]
+
+    def _next_ready(self) -> Optional[Dict[str, Any]]:
+        """The first queued VM whose legacy host and target datastore are both under their limits (overall parallelism
+        is checked by the caller). An unread host counts against no host limit but still against the datastore's."""
+        per_host = max(1, int(getattr(self.cfg, "xvc_max_per_source_host", 2)))
+        per_ds = max(1, int(getattr(self.cfg, "xvc_max_per_datastore", 2)))
+        hosts: Dict[str, int] = {}
+        dss: Dict[str, int] = {}
+        for item in self._in_flight:
+            h, d = item.get("host", ""), item.get("datastore", "")
+            if h:
+                hosts[h] = hosts.get(h, 0) + 1
+            if d:
+                dss[d] = dss.get(d, 0) + 1
+        for i, rec in enumerate(self._queue):
+            ds = (rec.get("placement") or {}).get("datastore_id", "")
+            if ds and dss.get(ds, 0) >= per_ds:
+                continue
+            host = self._src_host(rec)
+            if host and hosts.get(host, 0) >= per_host:
+                continue
+            rec["_host"], rec["_datastore"] = host, ds
+            return self._queue.pop(i)
+        return None
+
     def _loop(self, dry_run: bool) -> None:
-        parallel = max(1, min(2, int(getattr(self.cfg, "xvc_parallel", 1))))
+        parallel = max(1, min(8, int(getattr(self.cfg, "xvc_parallel", 4))))
         poll = float(getattr(self.cfg, "xvc_poll_interval_seconds", 10))
         timeout_s = 60 * float(getattr(self.cfg, "xvc_task_timeout_minutes", 240))
         while self._queue or self._in_flight:
             while self._queue and len(self._in_flight) < parallel and not self.stopping:
-                rec = self._queue.pop(0)
+                rec = self._next_ready()
+                if rec is None:          # everything queued waits on a busy host or datastore
+                    break
                 self._submit(rec, dry_run)
             if self.stopping:
                 self._queue = []
@@ -1568,6 +1625,7 @@ class Migrator:
             return
         # write-ahead: the record says "migrating" before vCenter is asked, so a crash can never
         # leave a VM moving with no record of it
+        summary = dict(summary, t_start=time.time())
         rec = self.store.set_mig_state(rec["id"], st.M_MIGRATING, plan=summary, target_vc=self.target_server,
                                        task_moref="", progress=0, bump_attempts=True, message="submitting")
         try:
@@ -1587,7 +1645,8 @@ class Migrator:
         self.summary["submitted"] += 1
         self.log("  -> {} moving to {} / {} on {} ({})".format(rec["vm_name"], summary["cluster"],
                                                               summary["folder"] or "(root)", summary["datastore"], task))
-        self._in_flight.append({"rec": self.store.get_migration(rec["id"]) or rec, "task": task or ""})
+        self._in_flight.append({"rec": self.store.get_migration(rec["id"]) or rec, "task": task or "",
+                                "host": rec.get("_host", ""), "datastore": rec.get("_datastore", "")})
 
 
 # =============================================================================== reporting
@@ -1663,7 +1722,49 @@ def overview(store: st.Store, pg_map_path: str, landing_map_path: str) -> Dict[s
         "records": records, "counts": store.migration_counts(), "checked_at": last.get("at"),
         "checks_cleared": last.get("cleared", ""),
         "waves": [{"wave": w, "counts": c} for w, c in sorted(waves.items())],
+        "throughput": throughput(store),
         "pg_map": {"path": pg_map_path, "rows": pg_rows, "error": pg_error, "columns": PG_MAP_COLUMNS},
         "landing_map": {"path": landing_map_path, "rows": landing_rows, "error": landing_error,
                         "columns": LANDING_COLUMNS},
     }
+
+
+def throughput(store: st.Store) -> Dict[str, Any]:
+    """What the moves so far measured: per-copy GB/min and clone downtime (medians), and how many at once they ran."""
+    rates, downs, par = [], [], []
+    for r in store.query_migrations(states=list(st.MIG_ON_TARGET_STATES)):
+        p = r.get("plan") or {}
+        if p.get("gb_per_min"):
+            rates.append(float(p["gb_per_min"]))
+            par.append(int(p.get("parallel") or 1))
+        if p.get("downtime_min") is not None:
+            downs.append(float(p["downtime_min"]))
+
+    def median(xs: List[float]) -> Optional[float]:
+        if not xs:
+            return None
+        xs = sorted(xs)
+        mid = len(xs) // 2
+        return round(xs[mid] if len(xs) % 2 else (xs[mid - 1] + xs[mid]) / 2, 2)
+    return {"measured": len(rates), "gb_per_min": median(rates), "downtime_min": median(downs),
+            "parallel": max(par) if par else None}
+
+
+def wave_estimate(store: st.Store, cfg: Any, wave: Optional[int] = None) -> Dict[str, Any]:
+    """How long the VMs still to move (in one wave, or all) would take at the measured per-copy rate, run
+    `xvc_parallel` at once. Rough: copies sharing a link slow each other, which one measured rate cannot see."""
+    t = throughput(store)
+    sizes = {v["moref"]: float(v.get("disks_gb") or 0) for v in store.query_xvc_discovered()}
+    todo = [r for r in store.query_migrations(states=[st.M_PENDING])
+            if wave is None or int(r.get("wave") or 0) == int(wave)]
+    gb = round(sum(sizes.get(r["src_moref"], 0.0) for r in todo), 1)
+    clone_gb = [sizes.get(r["src_moref"], 0.0) for r in todo
+                if ((r.get("placement") or {}).get("mode") or DEFAULT_MODE) == "clone"]
+    out = dict(t, vms=len(todo), gb=gb, parallel_setting=int(getattr(cfg, "xvc_parallel", 4)), minutes=None,
+               clone_downtime_min=None)
+    if t["gb_per_min"]:
+        lanes = max(1, min(out["parallel_setting"], len(todo) or 1))
+        out["minutes"] = round(gb / (t["gb_per_min"] * lanes), 1)
+        if clone_gb:
+            out["clone_downtime_min"] = round(max(clone_gb) / t["gb_per_min"], 1)
+    return out
