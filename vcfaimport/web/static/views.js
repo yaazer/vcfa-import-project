@@ -894,7 +894,7 @@ VIEWS.stage = view({
   },
   paint(v) {
     const p = v.preview;
-    const legacy = xOn(v) && (v.x.inventory.selected || (v.x.records || []).length);
+    const legacy = xOn(v) && (xSelCount(v) || (v.x.records || []).length);
     if (!p.selected && !legacy) return emptyState('select', 'No VMs selected', 'Select the VMs to import first; this step decides where each one goes.', html`<button class="btn primary" data-act="go" data-to="select">Select VMs</button>`);
     const dirty = mapsSig(v) !== v.saved;
     const inMaps = uniq([].concat(v.fr.map((r) => r.namespace), v.nr.map((r) => r.namespace), v.tr.map((r) => r.namespace), p.records.map((r) => r.namespace))).sort();
@@ -2290,21 +2290,23 @@ const X_ACT = {
   xFilter(t, e, v) { v.xq = t.value; v.render(); },
   xFolder(t, e, v) { v.xfolder = t.dataset.f === '*' ? null : t.dataset.f; v.render(); },
   async xSel(t, e, v) {
-    await POST('/api/migrate/select', { morefs: [t.dataset.moref], selected: t.checked });
     const vm = v.x.inventory.vms.find((x) => x.moref === t.dataset.moref);
     if (vm) vm.selected = t.checked ? 1 : 0;
     v.render();
+    await POST('/api/migrate/select', { morefs: [t.dataset.moref], selected: t.checked });
+    await xLoad(v); v.render(); pulseSoon();
   },
   async xSelMany(t, e, v) {
     const rows = xInvRows(v);
     if (!rows.length) return;
-    await POST('/api/migrate/select', { morefs: rows.map((x) => x.moref), selected: t.checked });
     rows.forEach((x) => { x.selected = t.checked ? 1 : 0; });
     v.render();
+    await POST('/api/migrate/select', { morefs: rows.map((x) => x.moref), selected: t.checked });
+    await xLoad(v); v.render(); pulseSoon();
   },
   async xSelFolder(t, e, v) {
     await POST('/api/migrate/select', { folders: [t.dataset.f], selected: t.checked });
-    await xLoad(v); v.render();
+    await xLoad(v); v.render(); pulseSoon();
   },
   // Map & Stage
   xpgEdit(t, e, v) {
@@ -2376,7 +2378,7 @@ function xDiscoverCard(v) {
   const x = v.x, f = v.xf, src = x.source || {}, pin = x.pin || {}, c = x.creds;
   const on = xOn(v);
   if (on && !v.xedit) {
-    const inv = x.inventory;
+    const inv = Object.assign({}, x.inventory, { selected: xSelCount(v) });
     return html`<div class="card"><div class="card-h"><h3>Legacy vCenter ${tip('xvc_connect')}</h3><span class="sub">VMs here are moved to the VCF vCenter, then imported</span></div>
       <div class="card-b stack">
         <div class="kpis">${kpi('VMs', inv.vms.length, inv.read_at ? 'read ' + inv.read_at : 'not read yet')}${kpi('Selected to move', inv.selected, '')}
@@ -2420,6 +2422,9 @@ function xDiscoverCard(v) {
 }
 
 // ---- Select: legacy VMs to move
+// The selected count is always derived from the VMs themselves: one source of truth for the tile, the header,
+// the Next bar and the folder chips (a separate server total went stale while ticking boxes).
+const xSelCount = (v) => (v.x && v.x.inventory ? v.x.inventory.vms.filter((x) => x.selected).length : 0);
 function xInvRows(v) {
   const q = (v.xq || '').toLowerCase();
   return v.x.inventory.vms.filter((x) => (v.xfolder == null || inFolder(x.folder || '', v.xfolder))
@@ -2428,7 +2433,7 @@ function xInvRows(v) {
 function xSourceSwitch(v) {
   if (!v.x) return '';
   const on = xOn(v);
-  const inv = on ? v.x.inventory : { vms: [], selected: 0 };
+  const inv = on ? Object.assign({}, v.x.inventory, { selected: xSelCount(v) }) : { vms: [], selected: 0 };
   const vcfSel = (v.vms || []).filter((x) => x.selected).length;
   const tile = (k, ic, title, sub, total, sel) => html`<button type="button" class="${(v.src === 'legacy') === (k === 'legacy') ? 'on' : ''}" data-act="xSrc" data-k="${k}"
       aria-pressed="${(v.src === 'legacy') === (k === 'legacy') ? 'true' : 'false'}">
@@ -2445,7 +2450,7 @@ function xSourceSwitch(v) {
   </div>`;
 }
 function xSelectPage(v) {
-  const inv = v.x.inventory;
+  const inv = Object.assign({}, v.x.inventory, { selected: xSelCount(v) });
   if (!inv.vms.length) return emptyState('discover', 'The legacy VMs have not been read', 'Read them on Discover, under Legacy vCenter.', html`<button class="btn primary" data-act="go" data-to="discover">Discover</button>`);
   const rows = xInvRows(v);
   const folders = {};

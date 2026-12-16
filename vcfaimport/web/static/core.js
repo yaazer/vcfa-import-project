@@ -913,7 +913,7 @@ function stepDone(id, p) {
   if (!p) return false;
   const c = p.counts || {};
   const m = p.migrations || {};
-  return { discover: p.discovered.total > 0, select: p.discovered.selected > 0 || m.total > 0, stage: p.total > 0 || m.total > 0,
+  return { discover: p.discovered.total > 0 || m.inventory > 0, select: p.discovered.selected > 0 || m.selected > 0 || m.total > 0, stage: p.total > 0 || m.total > 0,
     waves: p.total > 0 && (c.pending || 0) < p.total, execute: p.total > 0 && (c.committed || 0) === p.total,
     validate: p.total > 0 && (c.committed || 0) === p.total && !m.failed }[id] || false;
 }
@@ -922,8 +922,10 @@ function stepStatus(id, p) {
   if (!p) return '';
   const c = p.counts || {}, d = p.discovered;
   switch (id) {
-    case 'discover': return d.total ? plural(d.total, 'VM') + ' found' : 'Read the vCenter inventory';
-    case 'select': return d.selected ? n(d.selected) + ' selected' : 'Choose what to import';
+    case 'discover': { const m = p.migrations || {}, all = (d.total || 0) + (m.inventory || 0);
+      return all ? plural(all, 'VM') + ' found' + (m.inventory ? ' · ' + n(m.inventory) + ' legacy' : '') : 'Read the vCenter inventory'; }
+    case 'select': { const m = p.migrations || {}, all = (d.selected || 0) + (m.selected || 0);
+      return all ? n(all) + ' selected' + (m.selected ? ' · ' + n(m.selected) + ' to move' : '') : 'Choose what to import'; }
     case 'stage': return p.total ? n(p.total) + ' in the queue' : 'Namespaces and subnets';
     case 'waves': return p.waves ? plural(p.waves, 'wave') : 'Order the queue';
     case 'execute': { const m = p.migrations || {}; return m.moving ? n(m.moving) + ' moving from legacy' : p.in_flight ? n(p.in_flight) + ' in flight' : c.committed ? n(c.committed) + ' of ' + n(p.total) + ' committed' : 'Move, precheck, import'; }
@@ -1172,6 +1174,10 @@ function wireEvents() {
 }
 
 // ---------------------------------------------------------------- pulse
+// Refresh the badges and the stepper now rather than at the next poll (after a change the user just made).
+function pulseSoon() {
+  GET('/api/pulse').then((p) => { S.pulse = Object.assign(S.pulse || {}, p); renderNav(); }).catch(() => {});
+}
 async function pulse() {
   let wait = 3000;
   try {

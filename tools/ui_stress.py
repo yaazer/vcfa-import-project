@@ -273,6 +273,21 @@ const SCENARIOS = {
     const all = document.querySelector('[data-change="xSelMany"]');
     all.checked = true; all.dispatchEvent(new Event('change', { bubbles: true }));
     check('six legacy VMs selected', await waitFor(async () => (await GET('/api/migrate')).inventory.selected === 6, 10000));
+    check('the tile, the header and the Next bar all say so', await waitFor(() =>
+      /6\s*selected of 6/.test(document.querySelector('.srcpick button.on').textContent.replace(/\s+/g, ' '))
+      && /6 of 6 selected/.test(document.querySelector('#view').textContent)
+      && document.querySelector('.flow-next [data-to="stage"]'), 5000));
+    check('the sidebar counts the legacy selection', await waitFor(() =>
+      /6 to move/.test(document.querySelector('#nav .flow-step[href="#/select"]').textContent), 8000),
+      document.querySelector('#nav .flow-step[href="#/select"]').textContent);
+    // untick one row: every count follows at once
+    const one = document.querySelector('[data-change="xSel"]');
+    one.checked = false; one.dispatchEvent(new Event('change', { bubbles: true }));
+    check('unticking one VM updates every count', await waitFor(() => /5 of 6 selected/.test(document.querySelector('#view').textContent)
+      && /5\s*selected of 6/.test(document.querySelector('.srcpick button.on').textContent.replace(/\s+/g, ' ')), 5000));
+    const back = document.querySelector('[data-change="xSel"]');
+    back.checked = true; back.dispatchEvent(new Event('change', { bubbles: true }));
+    await waitFor(async () => (await GET('/api/migrate')).inventory.selected === 6, 8000);
     await open('stage');
     check('Map & Stage shows the landing map', await waitFor(() => document.querySelector('#sec-landing'), 15000));
     check('every selected legacy folder is listed, none typed by hand', document.querySelectorAll('#sec-landing [data-act="xlOwn"]').length === 3
@@ -1922,6 +1937,9 @@ def main():
             vc.shutdown()
         os.environ.clear()
         os.environ.update(saved_env)
+        if not args.keep:
+            # each run leaves 150-450 MB of workspaces and Chrome profiles; /tmp is often a small tmpfs
+            shutil.rmtree(base_tmp, ignore_errors=True)
     print("\n{} scenario(s), {} failed, {:.0f}s".format(len(plan), failures, time.time() - started))
     return 1 if failures else 0
 

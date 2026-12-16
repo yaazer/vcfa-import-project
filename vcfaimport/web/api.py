@@ -285,6 +285,10 @@ class WebApp:
                 "SELECT COUNT(*) FROM approvals WHERE state=?", (access.PENDING,)).fetchone()[0]
             window = sch.next_open(self.store)
             mig = self.store.migration_counts()
+            src = (self.store.get_meta("xvc_source") or {}).get("server")
+            legacy_inv = self.store.conn.execute(
+                "SELECT COUNT(*) AS n, COALESCE(SUM(selected), 0) AS sel FROM xvc_discovered WHERE src_vc=?",
+                (src or "",)).fetchone()
         active = self.jobs.active
         latest = self.jobs.list()[:1]
         return {
@@ -303,7 +307,8 @@ class WebApp:
             "next_window": window,
             "migrations": {"total": sum(mig.values()), "moving": mig.get(st.M_MIGRATING, 0),
                            "failed": mig.get(st.M_FAILED, 0) + mig.get(st.M_POST_FAILED, 0),
-                           "landed": sum(mig.get(x, 0) for x in st.MIG_ON_TARGET_STATES)},
+                           "landed": sum(mig.get(x, 0) for x in st.MIG_ON_TARGET_STATES),
+                           "inventory": legacy_inv["n"], "selected": legacy_inv["sel"]},
             "me": current_user(),
             "code_changed": bool(self._code_stamp) and _code_mtime() > self._code_stamp,
         }
