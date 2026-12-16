@@ -616,7 +616,8 @@ function helpStart() {
     <div class="card-b"><dl class="facts">
       <dt>Accepted by</dt><dd>${S.legal.record.name} <span class="muted">as console user ${S.legal.record.identity}</span></dd>
       <dt>When</dt><dd>${fmtTime(S.legal.record.accepted_at)}</dd>
-      <dt>Version</dt><dd class="mono small">${S.legal.record.version} · ${S.legal.record.sha256.slice(0, 16)}</dd>
+      <dt>Terms version</dt><dd class="mono small" title="The terms' own version and the SHA-256 of the text accepted; the tool is ${(S.info && S.info.version) || ''}">${S.legal.record.version} · ${S.legal.record.sha256.slice(0, 16)}
+        ${S.legal.record.tool_version ? html`<span class="muted">(accepted with vcfa-import ${S.legal.record.tool_version})</span>` : ''}</dd>
       <dt>Read them</dt><dd><a href="#/help?doc=disclaimer">Terms of use</a> · <a href="#/help?doc=license">Licence (Apache 2.0)</a> · <a href="#/help?doc=thirdparty">Third-party notices</a></dd>
     </dl></div></div>` : ''}`;
 }

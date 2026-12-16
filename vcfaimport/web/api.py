@@ -1812,7 +1812,7 @@ class WebApp:
         return {"accepted": rec is not None, "record": rec, "user": user, "version": t["version"],
                 "sha256": t["sha256"], "markdown": t["text"], "summary": t["summary"],
                 "confirmations": list(legal.CONFIRMATIONS), "phrase": legal.ACCEPT_PHRASE,
-                "license": legal.LICENSE_NAME}
+                "license": legal.LICENSE_NAME, "tool_version": __version__}
 
     def legal_accept(self, q, body) -> Dict[str, Any]:
         """A console user accepts the terms (each person for themselves; any role may)."""

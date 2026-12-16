@@ -341,7 +341,8 @@ function termsPaint() {
     <div class="tg-head"><span class="gate-mark">${appIcon()}</span>
       <div class="grow"><h2 id="tg-title">Before you use vcfa-import</h2>
         <p class="muted">Everyone who uses this tool must read and accept its terms of use first. Nothing else in the console works until you do.</p></div>
-      <span class="tg-ver mono tiny" title="SHA-256 of the terms you are accepting">version ${d.version} · ${d.sha256.slice(0, 12)}</span></div>
+      <span class="tg-ver mono tiny">${d.tool_version ? html`<span title="The version of the tool">vcfa-import ${d.tool_version}</span><br>` : ''}<span
+        title="The terms carry their own version, apart from the tool's; the fingerprint is the SHA-256 of the exact text you accept">terms v${d.version} · ${d.sha256.slice(0, 12)}</span></span></div>
     <div class="tg-short"><b>In short</b><ul>${d.summary.map((s) => html`<li>${s}</li>`)}</ul></div>
     <div class="tabs tg-tabs" role="tablist">${tabs.map(([k, l]) => html`<button role="tab" class="${TG.tab === k ? 'on' : ''}" aria-selected="${TG.tab === k}" data-tg-tab="${k}">${l}</button>`)}</div>
     <div class="tg-scroll doc" id="tg-scroll" tabindex="0" aria-label="Full text">${termsBody()}</div>
