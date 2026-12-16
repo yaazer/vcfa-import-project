@@ -129,6 +129,7 @@ class Config:
     xvc_ds_headroom_pct: int = 10           # free space needed on the datastore beyond the disks
     xvc_compliance_retries: int = 6         # live compliance reads after landing (SPBM lags)
     xvc_compliance_retry_seconds: int = 20
+    xvc_shutdown_timeout_seconds: int = 600 # clone mode: how long the original's guest may take to shut down
 
     # ---- naming -----------------------------------------------------------
     batch_name_prefix: str = "imp"
@@ -225,7 +226,8 @@ class Config:
                 ", ".join(APPROVABLE_STAGES), ", ".join(bad)))
         if not 1 <= int(self.xvc_parallel) <= 2:
             raise ConfigError("xvc_parallel must be 1 or 2")
-        for key in ("xvc_poll_interval_seconds", "xvc_task_timeout_minutes", "xvc_compliance_retries"):
+        for key in ("xvc_poll_interval_seconds", "xvc_task_timeout_minutes", "xvc_compliance_retries",
+                    "xvc_shutdown_timeout_seconds"):
             if int(getattr(self, key)) < 1:
                 raise ConfigError("{} must be >= 1".format(key))
         if int(self.xvc_ds_headroom_pct) < 0 or int(self.xvc_compliance_retry_seconds) < 0:
@@ -335,6 +337,7 @@ storage_compliance_enforce = true   # refuse a VM not COMPLIANT, or on a policy 
 # xvc_ds_headroom_pct          = 10   # datastore free space beyond the VM's disks
 # xvc_compliance_retries       = 6    # live storage-compliance reads after landing
 # xvc_compliance_retry_seconds = 20
+# xvc_shutdown_timeout_seconds = 600  # clone mode: guest shutdown of the original; never forced
 
 [naming]
 batch_name_prefix = "imp"

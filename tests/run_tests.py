@@ -8498,6 +8498,75 @@ def t_web_xvc():
                 c.close()
             rig.close()
 
+@test("e2e: xvc clone -- the original is shut down, copied with its MACs, kept powered off and annotated; "
+      "the clone joins the import queue")
+def t_e2e_xvc_clone():
+    with tempfile.TemporaryDirectory() as tmp:
+        rig = _XvcRig(tmp)
+        try:
+            out = rig.placed("--name", "leg-app-003", mode="clone")
+            assert out.returncode == 0, out.stdout
+            run = rig.cli("migrate", "run", "--yes").stdout
+            assert "cloned as" in run and "verified 1" in run, run
+            rec = json.loads(rig.cli("migrate", "status", "--json").stdout)[0]
+            eq(rec["state"], "mig_verified")
+            orig = rig.src.inventory["vms"]["vm-5003"]
+            eq(orig["power_state"], "POWERED_OFF", "the original is kept, powered off")
+            assert "Cloned to" in orig.get("_annotation", ""), orig.get("_annotation")
+            clone = rig.tgt.inventory["vms"][rec["target_moref"]]
+            eq(clone["power_state"], "POWERED_ON", "the clone runs, as the original did")
+            eq(clone["_detail"]["nics"]["4000"]["mac_address"], orig["_detail"]["nics"]["4000"]["mac_address"])
+            eq(clone["_extra"]["vcfa.xvc.source"], orig["_uuid"])
+            assert clone["_uuid"] != orig["_uuid"], "a clone has its own identity"
+            assert rec["handed_off_at"], "the clone joined the import queue"
+        finally:
+            rig.close()
+
+
+@test("e2e: xvc clone -- a failed copy powers the original back on and names the partial clone; a guest "
+      "that will not shut down is never forced, and nothing is cloned")
+def t_e2e_xvc_clone_failures():
+    with tempfile.TemporaryDirectory() as tmp:
+        rig = _XvcRig(tmp, fail="leg-app-003:clone_fail,leg-db-004:shutdown_hang")
+        try:
+            Path(rig.cfg_path).write_text(Path(rig.cfg_path).read_text() + "xvc_shutdown_timeout_seconds = 1\n")
+            rig.placed("--name", "leg-app-003", "--name", "leg-db-004", mode="clone")
+            rig.cli("migrate", "run", "--yes", expect=4)
+            recs = {r["vm_name"]: r for r in json.loads(rig.cli("migrate", "status", "--json").stdout)}
+            eq(recs["leg-app-003"]["state"], "mig_failed")
+            assert "powered on again" in recs["leg-app-003"]["message"], recs["leg-app-003"]["message"]
+            assert "partial clone" in recs["leg-app-003"]["message"], recs["leg-app-003"]["message"]
+            eq(rig.src.inventory["vms"]["vm-5003"]["power_state"], "POWERED_ON", "never left down")
+            eq(recs["leg-db-004"]["state"], "mig_failed")
+            assert "did not shut down in time" in recs["leg-db-004"]["message"], recs["leg-db-004"]["message"]
+            eq(rig.src.inventory["vms"]["vm-5004"]["power_state"], "POWERED_ON", "never forced off")
+            assert not any(v["name"] == "leg-db-004" for v in rig.tgt.inventory["vms"].values()), "nothing cloned"
+        finally:
+            rig.close()
+
+
+@test("e2e: xvc clone -- a run that ended after shutting the original down powers it back on at reconcile")
+def t_e2e_xvc_clone_reconcile():
+    from vcfaimport import state as st_mod
+    with tempfile.TemporaryDirectory() as tmp:
+        rig = _XvcRig(tmp)
+        try:
+            rig.placed("--name", "leg-app-003", mode="clone")
+            cfg, store = rig.store()
+            rec = store.query_migrations()[0]
+            store.set_mig_state(rec["id"], st_mod.M_MIGRATING, plan={"mode": "clone", "phase": "shutdown",
+                                                                     "src_was_on": True,
+                                                                     "instance_uuid": rec["instance_uuid"]})
+            store.close()
+            rig.src.inventory["vms"]["vm-5003"]["power_state"] = "POWERED_OFF"     # shut down, then the run ended
+            rig.cli("migrate", "reconcile")
+            rec = json.loads(rig.cli("migrate", "status", "--json").stdout)[0]
+            eq(rec["state"], "mig_failed")
+            eq(rig.src.inventory["vms"]["vm-5003"]["power_state"], "POWERED_ON")
+        finally:
+            rig.close()
+
+
 UNIT = [
     t_xvc_store_records, t_xvc_placement_resolution,
     t_terms_cli, t_terms_prompt_and_missing, t_terms_console,
@@ -8561,6 +8630,7 @@ UNIT = [
 E2E = [
     t_xvc_vijson_client, t_xvc_server_guards, t_xvc_prechecks, t_e2e_xvc_happy, t_e2e_xvc_failure_retry,
     t_e2e_xvc_reconcile, t_e2e_xvc_post_checks, t_e2e_xvc_lock, t_web_xvc,
+    t_e2e_xvc_clone, t_e2e_xvc_clone_failures, t_e2e_xvc_clone_reconcile,
     t_e2e_reset_campaign, t_web_reset_campaign,
     t_e2e_wave_cleanup, t_web_wave_cleanup, t_e2e_precheck_storage_release, t_e2e_vm_deleted_before_commit,
     t_e2e_portgroups_subnets,

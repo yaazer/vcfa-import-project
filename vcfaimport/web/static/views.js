@@ -454,7 +454,7 @@ VIEWS.select = view({
   paint(v) {
     // Two sources: VMs already on the VCF vCenter (import) and, once one is connected, a legacy vCenter's (move, then import)
     const sw = xSourceSwitch(v);
-    if (sw && v.src === 'legacy') return html`${sw}${xSelectPage(v)}`;
+    if (xOn(v) && v.src === 'legacy') return html`${sw}${xSelectPage(v)}`;
     return html`${sw}${v.paintVcf(v)}`;
   },
   paintVcf(v) {
@@ -1045,13 +1045,31 @@ VIEWS.stage = view({
       if (!ok) return;
       const r = await POST('/api/stage', Object.assign(stageBody(v), { save_maps: true }));
       v.saved = mapsSig(v);
+      const lr = ((r.legacy || {}).records || []);
+      const ln = lr.filter((x) => !x.locked);
+      const lNew = ln.filter((x) => x.state === 'new').length, lHeld = ln.filter((x) => x.problem).length;
+      const lClone = ln.filter((x) => x.mode === 'clone').length;
+      const lWaves = uniq(ln.map((x) => x.wave)).sort((a, b) => a - b);
+      const vcfChanged = r.added + r.updated;
+      const title = [r.staged ? plural(r.staged, 'VM') + ' into the import queue' : '', ln.length ? plural(ln.length, 'legacy VM') + ' to move' : ''].filter(Boolean).join(' and ');
       await modal({
-        title: 'Staged ' + plural(r.staged + (r.legacy_staged || 0), 'VM'), ic: 'check', confirm: 'Arrange waves', cancel: 'Stay here',
-        body: html`<div class="kpis">${kpi('Added', r.added, '')}${kpi('Updated', r.updated, '')}${kpi('Unchanged', r.unchanged, '')}${kpi('Locked', r.locked, 'in flight or done')}${(r.wave_moves || {}).moved ? kpi('Changed wave', r.wave_moves.moved, 'already queued') : ''}</div>
+        title: 'Staged ' + (title || 'nothing new'), ic: 'check', wide: true,
+        confirm: ln.length ? 'Go to Execute' : 'Arrange waves', cancel: 'Stay here',
+        body: html`${ln.length ? html`<div class="section-title" style="margin-top:0">${icon('vmotion')} From the legacy vCenter -- moved on Execute, then imported</div>
+            <div class="kpis">${kpi('To move', ln.length - lHeld, lClone ? n(lClone) + ' as clones' : 'moved, not cloned', null, 'var(--ok)')}
+              ${kpi('New in the plan', lNew, n(ln.length - lNew) + ' updated')}
+              ${kpi('Held back', lHeld, lHeld ? 'see below' : 'none', null, lHeld ? 'var(--bad)' : '')}
+              ${kpi(lWaves.length === 1 ? 'Wave' : 'Waves', lWaves.join(', ') || '--', '')}</div>
+            ${lHeld ? html`<div class="note warn mt-s"><ul class="plain">${ln.filter((x) => x.problem).slice(0, 8).map((x) => html`<li><b>${x.vm_name}</b>: ${x.problem}</li>`)}</ul></div>` : ''}
+            ${lr.length > ln.length ? html`<p class="small muted">${plural(lr.length - ln.length, 'legacy VM')} already moving or moved: left as they are.</p>` : ''}` : ''}
+          ${r.staged ? html`<div class="section-title" ${ln.length ? '' : raw('style="margin-top:0"')}>${icon('vcenter')} On the VCF vCenter -- in the import queue</div>
+            ${vcfChanged || r.locked ? html`<div class="kpis">${kpi('Added', r.added, '')}${kpi('Updated', r.updated, '')}${kpi('Unchanged', r.unchanged, '')}${kpi('Locked', r.locked, 'in flight or done')}${(r.wave_moves || {}).moved ? kpi('Changed wave', r.wave_moves.moved, 'already queued') : ''}</div>`
+              : html`<p class="small muted">${plural(r.staged, 'VM')} already in the queue, unchanged.</p>`}` : ''}
           ${((r.wave_moves || {}).refused || []).length ? html`<div class="note warn mt"><ul class="plain">${r.wave_moves.refused.slice(0, 10).map((c) => html`<li>${c}</li>`)}</ul></div>` : ''}
-          ${r.conflicts.length ? html`<div class="note warn mt"><ul class="plain">${r.conflicts.slice(0, 10).map((c) => html`<li>${c}</li>`)}</ul></div>` : ''}
-          ${(r.app_moves || []).length ? html`<div class="note info mt"><b>Applications kept together:</b><ul class="plain">${r.app_moves.slice(0, 10).map((c) => html`<li>${c}</li>`)}</ul></div>` : ''}`,
-      }).then((go2) => { if (go2) go('waves'); else v.refresh(); });
+          ${(r.conflicts || []).length ? html`<div class="note warn mt"><ul class="plain">${r.conflicts.slice(0, 10).map((c) => html`<li>${c}</li>`)}</ul></div>` : ''}
+          ${(r.app_moves || []).length ? html`<div class="note info mt"><b>Applications kept together:</b><ul class="plain">${r.app_moves.slice(0, 10).map((c) => html`<li>${c}</li>`)}</ul></div>` : ''}
+          ${ln.length ? html`<p class="small muted mt">Next: on <b>Execute</b>, <i>Move from the legacy vCenter</i> checks and moves them, wave by wave; once moved and checked they join the import queue for precheck. Arrange them on <b>Waves</b> first if needed.</p>` : ''}`,
+      }).then((go2) => { if (go2) go(ln.length ? 'execute' : 'waves'); else v.refresh(); });
     },
   },
 });
@@ -2304,6 +2322,10 @@ const X_ACT = {
     if (v === VIEWS.stage) runPreview(v);       // the legacy preview follows the landing map as it is edited
   },
   // a folder gets its own landing spot, starting from what it inherits; or goes back to inheriting
+  xlMode(t, e, v) {
+    xlRow(v, t.dataset.f, true).mode = t.dataset.k;
+    v.xlDirty = true; v.render(); if (v === VIEWS.stage) runPreview(v);
+  },
   xGoLanding() { const el = document.getElementById('sec-landing'); if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' }); },
   xlOwn(t, e, v) {
     const from = xlFor(v, t.dataset.f);
@@ -2321,9 +2343,12 @@ const X_ACT = {
   async xMove(t, e, v) {
     const recs = xWaveRecs(v).filter((r) => r.state === 'mig_pending');
     if (!recs.length) { toast('Nothing to move', 'Only VMs still to move are moved; retry failed ones first.', 'warn'); return; }
+    const clones = recs.filter((r) => (r.placement || {}).mode === 'clone').length;
     const ok = await modal({ title: 'Move ' + plural(recs.length, 'VM') + (v.xwave ? ' in ' + waveLabel(v.xwave) : '') + ' to the VCF vCenter?', ic: 'execute', confirm: 'Move them', danger: true, wide: true,
       body: html`<p>Each VM is checked again, then live-migrated off <b>${v.x.source.server}</b> onto <b>${v.x.pin.server}</b>: compute, storage and every network adapter change.
         At most <b>${v.x.settings.xvc_parallel}</b> at a time. A VM held back by a check does not move.</p>
+        ${clones ? html`<div class="note warn"><b>${plural(clones, 'VM')} will be cloned:</b> each original is shut down (its guest, cleanly), copied with the same MACs,
+          and kept powered off on the legacy vCenter. Its downtime lasts the copy. If a copy fails, the original is powered back on.</div>` : ''}
         <p>Moved VMs that pass their checks join the import queue in their wave, ready for precheck.</p>
         <p class="small muted">A move that fails leaves the VM on the legacy vCenter. Stop stops new moves and follows the running ones to the end; a move is never cancelled automatically.</p>` });
     if (ok) await startJob('migrate_run', Object.assign(xCredBody(v), { wave: v.xwave, confirm: true }));
@@ -2401,11 +2426,23 @@ function xInvRows(v) {
     && (!q || x.name.toLowerCase().includes(q) || (x.folder || '').toLowerCase().includes(q)));
 }
 function xSourceSwitch(v) {
-  if (!xOn(v)) return '';
-  const inv = v.x.inventory;
-  return html`<div class="seg mb" role="tablist">
-    <button class="${v.src !== 'legacy' ? 'on' : ''}" data-act="xSrc" data-k="vcf">VCF vCenter <span class="muted small">import</span></button>
-    <button class="${v.src === 'legacy' ? 'on' : ''}" data-act="xSrc" data-k="legacy">Legacy vCenter <span class="muted small">move, then import · ${n(inv.selected)} selected</span></button></div>`;
+  if (!v.x) return '';
+  const on = xOn(v);
+  const inv = on ? v.x.inventory : { vms: [], selected: 0 };
+  const vcfSel = (v.vms || []).filter((x) => x.selected).length;
+  const tile = (k, ic, title, sub, total, sel) => html`<button type="button" class="${(v.src === 'legacy') === (k === 'legacy') ? 'on' : ''}" data-act="xSrc" data-k="${k}"
+      aria-pressed="${(v.src === 'legacy') === (k === 'legacy') ? 'true' : 'false'}">
+    <span class="srcic">${icon(ic)}</span><span class="srct"><b>${title}</b><small>${sub}</small></span>
+    <span class="srcn"><b>${n(sel)}</b>selected of ${n(total)}</span></button>`;
+  return html`<div class="srcpick-h"><h2>Where are the VMs you want to bring into VCF Automation?</h2>
+    <span>Choose a source -- you can select from both</span></div>
+  <div class="srcpick" role="group" aria-label="Which vCenter to select VMs from">
+    ${tile('vcf', 'vcenter', 'VCF vCenter', 'Already on VCF: import them straight into a namespace', (v.vms || []).length, vcfSel)}
+    ${on ? tile('legacy', 'vmotion', 'Legacy vCenter', 'On vSphere 8: move (or clone) them to VCF with vMotion, then import', inv.vms.length, inv.selected)
+      : html`<button type="button" data-act="go" data-to="discover" title="Connect a legacy vCenter on Discover">
+        <span class="srcic">${icon('vmotion')}</span><span class="srct"><b>Legacy vCenter</b><small>not connected -- connect one on Discover to move (or clone) its VMs to VCF</small></span>
+        <span class="srcn">${icon('arrow')}</span></button>`}
+  </div>`;
 }
 function xSelectPage(v) {
   const inv = v.x.inventory;
@@ -2446,7 +2483,7 @@ function xPgRows(x) {
 function xOpt(items, cur, ph) {
   return html`<option value="">${ph}</option>${items.map(([val, lbl]) => html`<option value="${val}" ${attr(String(cur) === String(val), 'selected')}>${lbl}</option>`)}`;
 }
-const XL_EMPTY = { source_folder: '', namespace: '', cluster: '', pool: '', host: '', vm_folder: '', datastore: '', policy: '' };
+const XL_EMPTY = { source_folder: '', mode: 'move', namespace: '', cluster: '', pool: '', host: '', vm_folder: '', datastore: '', policy: '' };
 // The saved landing map, as rows; folders are only ever chosen from the legacy inventory, never typed.
 function xLandingRows(x) {
   return (x.landing_map.rows || []).map((r) => Object.assign({}, XL_EMPTY, r, { source_folder: r.source_folder === '/' ? '/' : (r.source_folder || '').replace(/^\/+|\/+$/g, '') || '/' }));
@@ -2496,7 +2533,13 @@ function xLandingFields(v, r, f) {
   // the policies the chosen namespace offers; all of them only when its offer has not been read
   const pols = nsEntry && nsEntry.policies ? nsEntry.policies : Object.values(cat.policies || {});
   const mapNs = r.vm_folder ? xNamespaceOf(v, r.vm_folder) : '';
+  const clone = r.mode === 'clone';
   return html`<div class="stack" style="gap:10px">
+    <div class="row wrap" style="gap:10px;align-items:center"><div class="seg" role="group" aria-label="Move or clone">
+      <button type="button" class="${clone ? '' : 'on'}" data-act="xlMode" data-f="${f}" data-k="move">${icon('vmotion')} Move</button>
+      <button type="button" class="${clone ? 'on' : ''}" data-act="xlMode" data-f="${f}" data-k="clone">${icon('plus')} Clone, keep the original</button></div>
+      <span class="small muted">${clone ? 'The original is shut down, copied with the same MACs, and kept powered off on the legacy vCenter as a fallback.'
+        : 'The VM itself moves: it leaves the legacy vCenter, live if it is running.'}</span> ${tip('xvc_mode')}</div>
     <div class="form-grid" style="grid-template-columns:minmax(220px,1fr) 2fr;align-items:end">
       ${fld(html`<b>1 · Destination namespace</b> ${tip('namespace')}`, sel('namespace', nsList.map((x) => [x.name, x.name + (x.policies ? ' · offers ' + x.policies.join(', ') : '')]), '-- choose where they are imported --'))}
       <div class="small ${noNs ? 'warn-text' : 'muted'}" style="padding-bottom:8px">${noNs
@@ -2541,7 +2584,7 @@ function xLandingCard(v) {
           ${xLandingFields(v, own, f)}</div>`;
         const via = by ? (by.via === '/' ? 'the default' : by.via) : 'nothing';
         return html`<div class="row" style="justify-content:space-between;border-top:1px solid var(--line);padding-top:10px;gap:12px"><div>${label}
-          <div class="small ${xlDone(by && by.row) ? 'muted' : 'warn-text'}">${xlDone(by && by.row) ? html`lands like ${via}: <b>${by.row.namespace}</b> · ${by.row.cluster} · ${by.row.vm_folder} · ${by.row.datastore} (${by.row.policy})`
+          <div class="small ${xlDone(by && by.row) ? 'muted' : 'warn-text'}">${xlDone(by && by.row) ? html`${by.row.mode === 'clone' ? 'cloned' : 'lands'} like ${via}: <b>${by.row.namespace}</b> · ${by.row.cluster} · ${by.row.vm_folder} · ${by.row.datastore} (${by.row.policy})`
             : 'no landing spot yet -- complete the default above, or give this folder its own'}</div></div>
           <button class="btn sm" data-act="xlOwn" data-f="${f}" title="Give this folder a landing spot of its own">Own landing spot</button></div>`;
       })}
@@ -2574,7 +2617,7 @@ function xStagePreview(p) {
     <div class="table-wrap" style="max-height:320px"><table class="t compact"><thead><tr><th>VM</th><th>Wave</th><th>Namespace</th><th>Lands on</th><th></th></tr></thead><tbody>
     ${l.records.map((r) => { const pl = r.placement || {}; return html`<tr><td><b>${r.vm_name}</b><div class="tiny faint">${r.folder || '(root)'}</div></td>
       <td>${waveLabel(r.wave)}</td><td>${r.namespace || html`<a role="button" class="warn-text" data-act="xGoLanding" title="Choose one under Where the legacy VMs land">choose one</a>`}</td>
-      <td class="small">${pl.cluster ? pl.cluster + ' / ' + (pl.folder || '(root)') + ' · ' + pl.datastore + ' (' + pl.policy + ')' : html`<span class="warn-text">no landing spot</span>`}</td>
+      <td class="small">${pl.mode === 'clone' ? html`<span class="tag info">clone</span> ` : ''}${pl.cluster ? pl.cluster + ' / ' + (pl.folder || '(root)') + ' · ' + pl.datastore + ' (' + pl.policy + ')' : html`<span class="warn-text">no landing spot</span>`}</td>
       <td>${r.locked ? html`<span class="tag info">already ${MIG_LABEL[r.state] || r.state}</span>` : r.problem ? html`<span class="tag warn" title="${r.problem}">held</span>` : ''}</td></tr>`; })}
     </tbody></table></div>
     ${l.problems.length ? html`<div class="note warn mt-s"><ul class="plain">${l.problems.slice(0, 8).map((x) => html`<li>${x}</li>`)}</ul></div>` : ''}`;
@@ -2623,17 +2666,29 @@ function xMoveCard(v) {
         ${recs.map((r) => { const pl = r.placement || {}; return html`<tr><td><b>${r.vm_name}</b><div class="tiny faint">${r.src_moref}${r.target_moref ? ' → ' + r.target_moref : ''}</div></td>
           <td>${waveLabel(r.wave)}</td>
           <td>${migTag(r)}${r.state === 'mig_migrating' ? html`<div class="progress mt-s"><span style="width:${r.progress || 0}%"></span></div>` : ''}</td>
-          <td class="small">${pl.cluster ? pl.cluster + ' / ' + (pl.folder || '(root)') + ' · ' + pl.datastore : html`<span class="muted">no landing spot</span>`}</td>
+          <td class="small">${pl.mode === 'clone' ? html`<span class="tag info" title="cloned: the original is kept, powered off">clone</span> ` : ''}${pl.cluster ? pl.cluster + ' / ' + (pl.folder || '(root)') + ' · ' + pl.datastore : html`<span class="muted">no landing spot</span>`}</td>
           <td>${xChecks(r)}</td>
           <td>${['mig_pending', 'mig_failed'].includes(r.state) ? html`<button class="btn ghost xs" data-act="xSkip" data-id="${r.id}" title="Leave this VM where it is">${icon('skip')}</button>` : ''}</td></tr>`; })}
       </tbody></table></div>
     </div>
     <div class="card-f"><button class="btn" data-act="xCheck" ${attr(jobBusy() || !pending, 'disabled')}>${icon('shield')} Check moves</button>
       <button class="btn ghost" data-act="xDry" ${attr(jobBusy() || !pending, 'disabled')}>Dry run</button>
-      <button class="btn primary" data-act="xMove" ${attr(jobBusy() || !pending, 'disabled')}>${icon('execute')} Move ${v.xwave ? waveLabel(v.xwave) : 'all waves'}</button>
+      <button class="btn primary" data-act="xMove" ${attr(jobBusy() || !pending, 'disabled')}>${icon('execute')} Move${recs.some((r) => (r.placement || {}).mode === 'clone') ? ' / clone' : ''} ${v.xwave ? waveLabel(v.xwave) : 'all waves'}</button>
       <span class="spacer"></span>
       ${cnt('mig_failed') ? html`<button class="btn ghost" data-act="xRetry" ${attr(jobBusy(), 'disabled')}>${icon('refresh')} Retry ${n(cnt('mig_failed'))} failed</button>` : ''}
       <button class="btn ghost" data-act="xReconcile" ${attr(jobBusy() || !moving, 'disabled')}>Reconcile</button></div></div>`;
+}
+
+// The originals clone mode left on the legacy vCenter, powered off: listed for a person to retire. Never deleted here.
+function xOriginals(v) {
+  const kept = (v.x.records || []).filter((r) => (r.plan || {}).mode === 'clone' && ['mig_landed', 'mig_verified', 'mig_post_failed'].includes(r.state));
+  if (!kept.length) return '';
+  return html`<div class="card mb"><div class="card-h"><h3>Originals kept on the legacy vCenter ${tip('xvc_mode')}</h3><span class="sub">powered off · retire them yourself once the import is done</span></div>
+    <div class="table-wrap"><table class="t"><thead><tr><th>Original</th><th>Clone</th><th>Import</th></tr></thead><tbody>
+    ${kept.map((r) => html`<tr><td><b>${r.vm_name}</b> <span class="tiny faint">${r.src_moref} on ${v.x.source.server}</span></td>
+      <td class="small">${r.target_moref}</td>
+      <td>${r.queued ? html`<span class="tag info">in the import queue</span>` : migTag(r)}</td></tr>`)}</tbody></table></div>
+    <div class="card-f small muted">Each carries a note in vCenter saying where its clone went. Do not power one on while its clone runs: same IP, same MACs.</div></div>`;
 }
 
 // ================================================================== VALIDATE
@@ -2656,6 +2711,7 @@ VIEWS.validate = view({
           </tbody></table></div>` : html`<div class="card-b small muted">No VM has been moved from a legacy vCenter.</div>`}
         <div class="card-f"><button class="btn" data-act="xVerify" ${attr(!!job || !(open + bad), 'disabled')}>${icon('check')} Check ${n(open + bad)} again</button>
           <span class="small muted">VMs that pass join the import queue in their wave.</span></div></div>`, !recs.length ? '' : bad ? 'warn' : open ? 'now' : 'done')}
+      ${xOriginals(v)}
       ${flowSec(2, html`<div class="card"><div class="card-h"><h3>After the import ${tip('verification')}</h3><span class="sub">power, Tools, IP kept, ping${(o.verify_ports || []).length ? ', ports' : ''}</span></div>
         <div class="card-b">${c.committed ? html`${o.verify ? html`<div class="row wrap" style="gap:14px"><span>${verifyTag('ok')} <b>${n(o.verify.ok || 0)}</b></span><span>${verifyTag('fail')} <b>${n(o.verify.fail || 0)}</b></span>
           <span>${verifyTag('warn')} <b>${n(o.verify.warn || 0)}</b></span><span class="muted">not checked <b>${n(o.verify.none || 0)}</b></span></div>` : ''}

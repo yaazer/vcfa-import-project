@@ -284,6 +284,15 @@ const SCENARIOS = {
       setSel(document.querySelector('#sec-landing select[data-f="/"][data-k="' + k + '"]'), lbl); await sleep(40);
     }
     check('the default names its namespace', /Imported into prod-web-ns1/.test(document.querySelector('#sec-landing').textContent));
+    click('#sec-landing [data-act="xlMode"][data-f="/"][data-k="clone"]');
+    check('clone mode can be chosen, and the preview says so', await waitFor(() => /clone/.test(document.querySelector('#stage-preview').textContent), 5000));
+    click('#sec-landing [data-act="xlMode"][data-f="/"][data-k="move"]');
+    await waitFor(() => !/\bclone\b/.test((document.querySelector('#stage-preview .tag.info') || {}).textContent || ''), 5000);
+    await open('select');
+    check('Select leads with the two sources as tiles', document.querySelectorAll('.srcpick button').length === 2
+      && document.querySelector('.srcpick button svg .mv') && document.querySelector('.srcpick button svg .led'));
+    await open('stage');
+    await waitFor(() => document.querySelector('#sec-landing'), 10000);
     check('a datastore the cluster\'s hosts do not mount is not offered',
       ![...document.querySelector('#sec-landing select[data-f="/"][data-k="datastore"]').options].some((o) => o.textContent.startsWith('DMZ-DS')));
     click('#sec-landing [data-act="xlOwn"]');
@@ -304,7 +313,11 @@ const SCENARIOS = {
     click('[data-act="stage"]');
     check('staging asks first', await waitFor(() => document.querySelector('#modal-root [data-m="yes"]'), 5000));
     click('#modal-root [data-m="yes"]');
-    check('the result offers the waves', await waitFor(() => document.querySelector('#modal-root [data-m="no"]'), 10000));
+    check('the result says the legacy VMs were staged', await waitFor(() => /Staged 6 legacy VMs to move/.test((document.querySelector('#modal-root h2') || {}).textContent || ''), 10000),
+      (document.querySelector('#modal-root') || {}).textContent);
+    check('and counts them, not the empty queue', /To move/.test(document.querySelector('#modal-root').textContent)
+      && !/Added/.test(document.querySelector('#modal-root').textContent));
+    check('the result leads on to Execute', /Go to Execute/.test((document.querySelector('#modal-root [data-m="yes"]') || {}).textContent || ''));
     click('#modal-root [data-m="no"]');
     check('six legacy VMs are staged with a landing spot', await waitFor(async () => {
       const r = (await GET('/api/migrate')).records; return r.length === 6 && r.every((x) => x.placement.cluster === 'PROD-CL01' && x.wave >= 1);

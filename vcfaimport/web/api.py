@@ -595,6 +595,9 @@ class WebApp:
         summary["staged"] = len(result.records)
         summary["legacy_staged"] = legacy["staged"]
         summary["legacy_problems"] = legacy["problems"]
+        summary["legacy"] = {"records": [{k: r.get(k) for k in ("vm_name", "wave", "namespace", "state", "locked", "problem")}
+                                         | {"mode": (r.get("placement") or {}).get("mode") or "move"}
+                                         for r in legacy["records"]]}
         summary["problems"] = result.problems
         summary["app_moves"] = result.app_moves
         summary["ns_conflicts"] = result.ns_conflicts

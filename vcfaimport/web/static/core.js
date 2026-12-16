@@ -58,6 +58,10 @@ function mount(el, content) {
 
 // ----------------------------------------------------------------- icons
 const ICONS = {
+  // the two sources on Select: VMs already on the VCF vCenter, and VMs a legacy vCenter moves over first
+  // (parts carry classes so the Select tiles can animate them: server lights blink, the VM crosses between hosts)
+  vcenter: '<rect class="srv" x="4" y="3" width="16" height="6" rx="1.5"/><rect class="srv" x="4" y="11" width="16" height="6" rx="1.5"/><circle class="led a" cx="8" cy="6" r="1" fill="currentColor" stroke="none"/><circle class="led b" cx="8" cy="14" r="1" fill="currentColor" stroke="none"/><path d="M15 6h2M15 14h2M12 21h8M4 21h4M12 17v4"/>',
+  vmotion: '<rect class="h1" x="2.5" y="6" width="7" height="10" rx="1.5"/><rect class="h2" x="14.5" y="6" width="7" height="10" rx="1.5"/><g class="mv"><path d="M9.5 11h5M12.5 8.5l2.5 2.5-2.5 2.5"/></g>',
   overview: '<rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/>',
   edit: '<path d="M4 20h4L19 9a2.1 2.1 0 00-3-3L5 17z"/><path d="M14 7l3 3"/>',
   discover: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><path d="M12 12l6-6"/>',

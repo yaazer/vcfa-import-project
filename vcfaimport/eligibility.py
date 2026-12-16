@@ -183,6 +183,12 @@ MIG_CAUSES: Dict[str, Dict[str, str]] = {
     "mig_locator_creds_missing": _mig("No credentials for the VCF side", "The move needs an account on the VCF "
                                       "vCenter (the ServiceLocator credential), and none was given.",
                                       "Set VCFA_VC_PASSWORD (or VCFA_XVC_LOCATOR_PASSWORD), or `auth save` it."),
+    "mig_clone_no_tools": _mig("Clone needs VM Tools to shut the guest down", "In clone mode the original is shut down "
+                               "cleanly before it is copied, which needs VM Tools running. The tool never forces a "
+                               "power-off.", "Start VM Tools, shut the VM down yourself, or move it instead of cloning."),
+    "mig_clone": _mig("Cloned, not moved", "The original is shut down, copied to the VCF vCenter with the same MACs, and "
+                      "kept powered off on the legacy vCenter as a fallback. Downtime lasts the whole copy; the copy "
+                      "needs the disk space twice until you retire the original.", "", "warn"),
     "mig_snapshot": _mig("Has snapshots", "The VM has snapshots; they move with it but make the move longer and "
                          "the import warns about them.", "Consolidate the snapshots first.", "warn"),
     "mig_tools_not_running": _mig("VM Tools not running", "The move does not need VM Tools, but the import "

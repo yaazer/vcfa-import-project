@@ -894,7 +894,7 @@ vcfa-import -c cfg.toml migrate connect --accept-thumbprint AB:CD:...   # after 
 vcfa-import -c cfg.toml migrate targets                       # clusters, pools, folders, datastores, portgroups, policies
 vcfa-import -c cfg.toml migrate inventory                     # read the legacy VMs
 vcfa-import -c cfg.toml migrate select --folder Legacy-Apps    # which of them move
-# xvc-landing-map.csv next to the config: source_folder,namespace,cluster,pool,host,vm_folder,datastore,policy
+# xvc-landing-map.csv next to the config: source_folder,namespace,cluster,pool,host,vm_folder,datastore,policy,mode
 vcfa-import -c cfg.toml stage --folder-map folder-map.csv      # landing spot, namespace and wave (and the VCF VMs)
 vcfa-import -c cfg.toml migrate check --wave 1                 # every precheck, incl. vCenter's own; moves nothing
 vcfa-import -c cfg.toml migrate run --wave 1 --yes             # move, verify, and put them in the import queue
@@ -910,6 +910,15 @@ is off), VCF VM folder, one datastore and one storage policy for the VM home and
 destination namespace is never moved. Names are
 checked against what `migrate targets` read; an unknown or ambiguous name is refused. `migrate place`
 overrides it for single VMs.
+
+**Move or clone**, per landing spot (the landing map's `mode` column, or `migrate place --mode clone`).
+*Move* takes the VM itself across -- live if it is running -- and nothing is left behind. *Clone* keeps the
+original as a fallback: its guest is shut down cleanly (VM Tools; the tool never forces a power-off and holds
+the VM when Tools is not running), it is copied to the VCF vCenter with the same MAC addresses, the copy is
+powered on if the original was running, and the original stays powered off on the legacy vCenter with a note
+saying where its clone went. Downtime lasts the whole copy, and the disks take space twice until you retire
+the original; Validate lists the originals kept. If a copy fails, the original is powered back on and any
+partial clone is named for you to remove.
 
 **Networks** move through `xvc-portgroup-map.csv` next to the config (`source_portgroup,target_portgroup
 [,target_switch]`, globs allowed). Every adapter must map to a VCF distributed portgroup. The target

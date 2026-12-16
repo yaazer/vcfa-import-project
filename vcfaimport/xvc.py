@@ -390,7 +390,9 @@ def match_pg(name: str, mapping: Dict[str, Dict[str, str]]) -> Optional[Dict[str
 META_LAST_CHECK = "xvc_last_check"      # {mig id: [hold records]} from the last check or run
 
 # namespace first: where a legacy VM is imported is decided before where it lands (user, 2026-12-16)
-LANDING_COLUMNS = ["source_folder", "namespace", "cluster", "pool", "host", "vm_folder", "datastore", "policy"]
+LANDING_COLUMNS = ["source_folder", "namespace", "cluster", "pool", "host", "vm_folder", "datastore", "policy", "mode"]
+MODES = ("move", "clone")       # clone: shut the original down, cold-clone it across, keep it powered off
+CLONE_MARKER = "vcfa.xvc.source"  # extraConfig key on a clone: the instance UUID of its original
 LANDING_MAP_NAME = "xvc-landing-map.csv"
 
 
@@ -467,6 +469,9 @@ def landing_from_rows(rows: Any, where: str = "landing map") -> Dict[str, Dict[s
         if not folder and not str(row.get("source_folder") or "").strip():
             continue
         entry = {c: str(row.get(c) or "").strip() for c in LANDING_COLUMNS[1:]}
+        entry["mode"] = (entry.get("mode") or "move").lower()
+        if entry["mode"] not in MODES:
+            raise SelectionError("{}: '{}' mode must be move or clone, not {}".format(where, folder or "/", entry["mode"]))
         missing = [c for c in ("namespace", "cluster", "vm_folder", "datastore", "policy") if not entry[c]]
         if missing:
             raise SelectionError("{}: '{}' has no {}".format(where, folder or "/", ", ".join(missing)))
@@ -516,6 +521,7 @@ def stage_legacy(store: st.Store, landing: Dict[str, Dict[str, str]], folder_map
                 try:
                     placement = resolve_placement(cat, cluster=e["cluster"], pool=e["pool"] or None, host=e["host"] or None,
                                                   vm_folder=e["vm_folder"], datastore=e["datastore"], policy=e["policy"])
+                    placement["mode"] = e.get("mode") or "move"
                 except SelectionError as exc:
                     problem = "landing map entry '{}': {}".format(hit[0] or "/", exc)
                     placement = {}
@@ -665,6 +671,11 @@ def place(store: st.Store, records: Sequence[Dict[str, Any]], placement: Dict[st
 
 
 # =============================================================================== the mover
+def _clone_spec(spec: Dict[str, Any]) -> Dict[str, Any]:
+    """The CloneVM_Task spec without this tool's own bookkeeping keys (folder and name travel as arguments)."""
+    return {k: v for k, v in spec.items() if not k.startswith("_") or k == "_typeName"}
+
+
 def _hold(rec: Dict[str, Any], code: str, detail: str = "") -> Dict[str, Any]:
     h = eligibility.hold({"moref": rec["src_moref"], "vm_name": rec["vm_name"]}, code, detail)
     h["mig_id"] = rec["id"]
@@ -891,7 +902,12 @@ class Migrator:
             if same:
                 holds.append(_hold(rec, "mig_name_conflict", "{} in {}".format(same[0].get("vm"), p["folder"])))
         power = str((facts["runtime"] or {}).get("powerState") or "")
-        summary = {"cluster": p["cluster"], "pool": p["pool"], "folder": p["folder"], "host": p.get("host", ""),
+        mode = p.get("mode") or "move"
+        if mode == "clone":
+            holds.append(_hold(rec, "mig_clone", "the original is shut down for the copy and kept, powered off"))
+            if power == "poweredOn" and "running" not in str(facts.get("tools") or "").lower():
+                holds.append(_hold(rec, "mig_clone_no_tools", str(facts.get("tools") or "unknown")))
+        summary = {"mode": mode, "folder_id": p["folder_id"], "cluster": p["cluster"], "pool": p["pool"], "folder": p["folder"], "host": p.get("host", ""),
                    "datastore": ds["name"], "datastore_id": p["datastore_id"], "policy": p["policy"],
                    "policy_id": p["policy_id"], "namespace": namespace, "disk_ids": disk_ids, "nics": nic_plan,
                    "power_state": power, "instance_uuid": uuid, "target_server": self.target_server,
@@ -913,6 +929,15 @@ class Migrator:
             "deviceChange": changes}
         if p.get("host_id"):
             spec["host"] = moref("HostSystem", p["host_id"])
+        if mode == "clone":
+            # the same landing, as a clone's location; the clone keeps its original's MACs (user, 2026-12-16), which is
+            # safe only because the original never runs at the same time (it is shut down first and left off)
+            for change in spec["deviceChange"]:
+                change["device"] = dict(change["device"], addressType="manual")
+            spec = {"_typeName": "VirtualMachineCloneSpec", "location": spec, "powerOn": False, "template": False,
+                    "config": {"_typeName": "VirtualMachineConfigSpec", "extraConfig": [
+                        {"_typeName": "OptionValue", "key": CLONE_MARKER, "value": uuid}]},
+                    "_folder": p["folder_id"], "_name": cfg.get("name") or rec["vm_name"]}
         if run_check:
             holds += self._check_relocate(rec, spec)
             if eligibility.mig_blocking(holds):
@@ -978,9 +1003,14 @@ class Migrator:
             checker = moref_value(self.svim.content.get("vmProvisioningChecker"))
             if not checker:
                 return [_hold(rec, "mig_check_failed", "the source vCenter has no provisioning checker")]
-            task = moref_value(self.svim.invoke("VirtualMachineProvisioningChecker", checker, "CheckRelocate_Task",
-                                                {"vm": moref("VirtualMachine", rec["src_moref"]), "spec": spec,
-                                                 "testType": CHECK_TESTS}))
+            if spec.get("_typeName") == "VirtualMachineCloneSpec":
+                task = moref_value(self.svim.invoke("VirtualMachineProvisioningChecker", checker, "CheckClone_Task", {
+                    "vm": moref("VirtualMachine", rec["src_moref"]), "folder": moref("Folder", spec["_folder"]),
+                    "name": spec["_name"], "spec": _clone_spec(spec), "testType": CHECK_TESTS}))
+            else:
+                task = moref_value(self.svim.invoke("VirtualMachineProvisioningChecker", checker, "CheckRelocate_Task",
+                                                    {"vm": moref("VirtualMachine", rec["src_moref"]), "spec": spec,
+                                                     "testType": CHECK_TESTS}))
             info = self.svim.wait_task(task or "", poll=1.0, timeout=600, sleep=self.sleep)
         except VCenterError as exc:
             return [_hold(rec, "mig_check_failed", "the check could not run: {}".format(str(exc)[:200]))]
@@ -1009,6 +1039,8 @@ class Migrator:
 
     def _settle(self, rec: Dict[str, Any], info: Optional[Dict[str, Any]]) -> str:
         """Decide a submitted move's outcome from where the VM actually is."""
+        if (rec.get("plan") or {}).get("mode") == "clone":
+            return self._clone_settle(rec, info)
         reason = task_error(info) if info and info.get("state") == "error" else (
             "the task is no longer known to the source vCenter" if info is None else "")
         on_src, on_tgt = self.locate(rec)
@@ -1062,9 +1094,14 @@ class Migrator:
             self.store.set_mig_state(rec["id"], st.M_LANDED, message="landed; the VCF vCenter did not return {} "
                                      "for checking -- `migrate verify` later".format(new or "its moref"))
             return st.M_LANDED
-        got_uuid = str((detail.get("identity") or {}).get("instance_uuid") or "")
-        add("identity", got_uuid == plan_.get("instance_uuid") if got_uuid else None,
-            "instance UUID {}".format(got_uuid or "not reported"))
+        if plan_.get("mode") == "clone":
+            marker = self._clone_marker(new)
+            add("identity", (marker == plan_.get("instance_uuid")) if marker is not None else None,
+                "clone of {} (marker {})".format(rec["src_moref"], marker or "not read"))
+        else:
+            got_uuid = str((detail.get("identity") or {}).get("instance_uuid") or "")
+            add("identity", got_uuid == plan_.get("instance_uuid") if got_uuid else None,
+                "instance UUID {}".format(got_uuid or "not reported"))
         disks = detail.get("disks") or {}
         wrong_ds = []
         for key, d in disks.items():
@@ -1121,12 +1158,214 @@ class Migrator:
         self.log("  ok {} verified on the VCF vCenter ({})".format(rec["vm_name"], new))
         return st.M_VERIFIED
 
+    # ----------------------------------------------------------------- clone mode
+    # Phases (plan["phase"]): shutdown -> clone -> poweron -> landed. Every phase is recorded before it starts, so
+    # reconcile knows what the tool had done when a run ended. The original is never deleted; if anything fails
+    # before the clone is complete, the original is powered back on when the tool had shut it down.
+    def _clone_marker(self, moid: str) -> Optional[str]:
+        try:
+            cfg = self.tvim.get("VirtualMachine", moid, "config") or {}
+        except VCenterError:
+            return None
+        for opt in cfg.get("extraConfig") or []:
+            if isinstance(opt, dict) and opt.get("key") == CLONE_MARKER:
+                return str(opt.get("value") or "")
+        return ""
+
+    def find_clone(self, rec: Dict[str, Any]) -> Tuple[Optional[bool], Optional[str]]:
+        """(answered?, moref of the clone on the VCF vCenter) -- found by name in its landing folder and confirmed
+        by the marker naming its original; never by name alone."""
+        plan_ = rec.get("plan") or {}
+        folder_id = plan_.get("folder_id") or (rec.get("placement") or {}).get("folder_id")
+        try:
+            same = [v.get("vm") for v in self.trest.get("/vcenter/vm", {"folders": folder_id}) or []
+                    if str(v.get("name", "")).lower() == rec["vm_name"].lower()]
+        except VCenterError:
+            return False, None
+        for moid in same:
+            marker = self._clone_marker(moid)
+            if marker is None:
+                return False, None
+            if marker and marker == (plan_.get("instance_uuid") or rec.get("instance_uuid")):
+                return True, moid
+        return True, None
+
+    def _power(self, vim: VimClient, moid: str, on: bool) -> Optional[str]:
+        """Power a VM on (and wait); None when done, else why not."""
+        try:
+            task = moref_value(vim.invoke("VirtualMachine", moid, "PowerOnVM_Task", {}))
+            info = vim.wait_task(task or "", poll=1.0, timeout=600, sleep=self.sleep)
+        except VCenterError as exc:
+            return str(exc)[:200]
+        return None if info.get("state") == "success" else task_error(info)
+
+    def _restore_original(self, rec: Dict[str, Any]) -> str:
+        """The tool shut the original down and no clone was completed: power it back on."""
+        if not (rec.get("plan") or {}).get("src_was_on"):
+            return "the original was off before and stays off"
+        why = self._power(self.svim, rec["src_moref"], True)
+        return "the original is powered on again" if why is None else \
+            "the original could NOT be powered on again ({}): power it on in vCenter".format(why)
+
+    def _clone_submit(self, rec: Dict[str, Any], spec: Dict[str, Any], summary: Dict[str, Any]) -> None:
+        was_on = summary.get("power_state") == "poweredOn"
+        rec = self.store.set_mig_state(rec["id"], st.M_MIGRATING, plan=dict(summary, phase="shutdown", src_was_on=was_on),
+                                       target_vc=self.target_server, task_moref="", progress=0, bump_attempts=True,
+                                       message="shutting down the original" if was_on else "cloning")
+        self.summary["submitted"] += 1
+        item = {"rec": rec, "spec": spec, "phase": "shutdown",
+                "deadline": time.monotonic() + float(getattr(self.cfg, "xvc_shutdown_timeout_seconds", 600))}
+        if was_on:
+            try:
+                self.svim.invoke("VirtualMachine", rec["src_moref"], "ShutdownGuest", {})
+            except VCenterError as exc:
+                self.store.set_mig_state(rec["id"], st.M_FAILED, message="the guest refused to shut down ({}); the "
+                                         "original was left running, nothing was cloned".format(str(exc)[:150]))
+                self.summary["failed"] += 1
+                self.log("  !  {}: guest shutdown refused: {}".format(rec["vm_name"], exc))
+                return
+            self.log("  ~  {}: shutting down the original for a cold clone".format(rec["vm_name"]))
+        self._in_flight.append(item)
+
+    def _clone_start(self, item: Dict[str, Any]) -> bool:
+        rec, spec = item["rec"], item["spec"]
+        plan_ = dict(rec.get("plan") or {}, phase="clone")
+        rec = self.store.set_mig_state(rec["id"], st.M_MIGRATING, plan=plan_, message="cloning")
+        try:
+            task = moref_value(self.svim.invoke("VirtualMachine", rec["src_moref"], "CloneVM_Task", {
+                "folder": moref("Folder", spec["_folder"]), "name": spec["_name"], "spec": _clone_spec(spec)}))
+        except VimFault as exc:
+            msg = self._restore_original(rec)
+            self.store.set_mig_state(rec["id"], st.M_FAILED, message="the source vCenter refused the clone ({}); {}"
+                                     .format(exc, msg))
+            self.summary["failed"] += 1
+            self.log("  !  {}: clone refused: {}; {}".format(rec["vm_name"], exc, msg))
+            return True
+        except VCenterError as exc:
+            self.log("  ?  {}: no answer to the clone ({}); looking for it".format(rec["vm_name"], str(exc)[:150]))
+            return self._clone_settle(self.store.get_migration(rec["id"]) or rec, None) != st.M_MIGRATING
+        item.update(rec=self.store.set_mig_state(rec["id"], st.M_MIGRATING, task_moref=task or "",
+                                                 message="cloning ({})".format(task)), phase="clone", task=task)
+        self.log("  -> {} cloning to {} / {} on {} ({})".format(rec["vm_name"], plan_.get("cluster"),
+                                                               plan_.get("folder") or "(root)", plan_.get("datastore"), task))
+        return False
+
+    def _clone_step(self, item: Dict[str, Any]) -> bool:
+        """Advance one clone; True when it is finished (whatever the outcome)."""
+        rec = self.store.get_migration(item["rec"]["id"]) or item["rec"]
+        item["rec"] = rec
+        if item["phase"] == "shutdown":
+            if not (rec.get("plan") or {}).get("src_was_on"):
+                return self._clone_start(item)
+            try:
+                power = str((self.svim.get("VirtualMachine", rec["src_moref"], "runtime") or {}).get("powerState"))
+            except VCenterError:
+                return False
+            if power == "poweredOff":
+                self.log("  .. {}: the original is off".format(rec["vm_name"]))
+                return self._clone_start(item)
+            if time.monotonic() > item["deadline"]:
+                self.store.set_mig_state(rec["id"], st.M_FAILED, message="the original did not shut down in time; it "
+                                         "was left as it is (it may still finish shutting down: check it in vCenter). "
+                                         "Nothing was cloned.")
+                self.summary["failed"] += 1
+                self.log("  !  {}: the guest did not shut down in time; nothing cloned".format(rec["vm_name"]))
+                return True
+            return False
+        if item["phase"] == "clone":
+            try:
+                info = self.svim.task_info(item["task"])
+            except VCenterError:
+                return False
+            if info is not None and str(info.get("state")) in ("queued", "running"):
+                if int(info.get("progress") or 0) != rec.get("progress"):
+                    self.store.set_mig_state(rec["id"], st.M_MIGRATING, progress=int(info.get("progress") or 0))
+                    self.log("  .. {} {}%".format(rec["vm_name"], info.get("progress") or 0))
+                return False
+            return self._clone_settle(rec, info) != st.M_MIGRATING
+        return True
+
+    def _clone_settle(self, rec: Dict[str, Any], info: Optional[Dict[str, Any]]) -> str:
+        """A clone's outcome from what is actually on the VCF vCenter (the marker), never from the task alone."""
+        plan_ = rec.get("plan") or {}
+        reason = task_error(info) if info and info.get("state") == "error" else ""
+        answered, clone = self.find_clone(rec)
+        if info is not None and info.get("state") == "error":
+            msg = self._restore_original(rec)
+            left = " A partial clone {} is on the VCF vCenter: remove it there.".format(clone) if clone else ""
+            self.store.set_mig_state(rec["id"], st.M_FAILED, message="the clone failed: {}; {}.{}".format(
+                reason, msg, left))
+            self.summary["failed"] += 1
+            self.log("  !  {}: clone failed ({}); {}{}".format(rec["vm_name"], reason, msg, left))
+            return st.M_FAILED
+        if clone and (info is None or info.get("state") == "success"):
+            return self._clone_finish(rec, clone)
+        if not answered:
+            self.store.set_mig_state(rec["id"], st.M_MIGRATING, message="the VCF vCenter did not answer: check by hand, "
+                                     "then `migrate reconcile`")
+            self.summary["unknown"] += 1
+            return st.M_MIGRATING
+        msg = self._restore_original(rec)
+        self.store.set_mig_state(rec["id"], st.M_FAILED, message="no clone was found on the VCF vCenter ({}); {}".format(
+            "the task reports success" if info else "the task is no longer known", msg))
+        self.summary["failed"] += 1
+        return st.M_FAILED
+
+    def _clone_finish(self, rec: Dict[str, Any], clone: str) -> str:
+        plan_ = rec.get("plan") or {}
+        if plan_.get("src_was_on"):
+            self.store.set_mig_state(rec["id"], st.M_MIGRATING, plan=dict(plan_, phase="poweron"), target_moref=clone,
+                                     message="powering on the clone")
+            why = self._power(self.tvim, clone, True)
+            if why:
+                self.log("  !  {}: the clone {} did not power on: {}".format(rec["vm_name"], clone, why))
+        try:   # leave a note on the original: where it went, and not to power it on
+            self.svim.invoke("VirtualMachine", rec["src_moref"], "ReconfigVM_Task", {"spec": {
+                "_typeName": "VirtualMachineConfigSpec", "annotation": "Cloned to {} as {} by vcfa-import on {}. Kept "
+                "powered off as a fallback: do not power it on while the clone runs (same IP and MACs).".format(
+                    self.target_server, clone, time.strftime("%Y-%m-%d %H:%M"))}})
+        except VCenterError as exc:
+            self.log("  ~  {}: could not annotate the original: {}".format(rec["vm_name"], str(exc)[:120]))
+        rec = self.store.set_mig_state(rec["id"], st.M_LANDED, plan=dict(plan_, phase="done"), target_moref=clone,
+                                       target_vc=self.target_server, progress=100,
+                                       message="cloned as {}; the original is kept powered off".format(clone))
+        self.summary["landed"] += 1
+        self.log("  >  {} cloned as {} (original kept, powered off)".format(rec["vm_name"], clone))
+        return self.post_check(rec)
+
+    def _clone_reconcile(self, rec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """A clone left mid-way by an earlier run: follow it if it still runs, else settle it from the facts."""
+        plan_ = rec.get("plan") or {}
+        if plan_.get("phase") == "clone" and rec.get("task_moref"):
+            try:
+                info = self.svim.task_info(rec["task_moref"])
+            except VCenterError:
+                return None
+            if info and str(info.get("state")) in ("queued", "running"):
+                self.log("  .. {} still cloning ({}%)".format(rec["vm_name"], info.get("progress") or 0))
+                return {"rec": rec, "phase": "clone", "task": rec["task_moref"]}
+            self._clone_settle(rec, info)
+            return None
+        if plan_.get("phase") in ("clone", "poweron", "done"):
+            self._clone_settle(rec, None)
+            return None
+        # interrupted while shutting the original down: nothing was cloned
+        msg = self._restore_original(rec)
+        self.store.set_mig_state(rec["id"], st.M_FAILED, message="interrupted before the clone started; {}".format(msg))
+        self.summary["failed"] += 1
+        return None
+
     # ----------------------------------------------------------------- reconcile / run
     def reconcile(self, follow: bool = False) -> List[Dict[str, Any]]:
         """Settle every mig_migrating record from facts, not memory. Running tasks are left running
         (and returned, so `run` can follow them)."""
         still = []
         for rec in self.store.query_migrations(states=[st.M_MIGRATING]):
+            if (rec.get("plan") or {}).get("mode") == "clone":
+                item = self._clone_reconcile(rec)
+                if item:
+                    still.append(item)
+                continue
             info = None
             if rec.get("task_moref"):
                 try:
@@ -1149,7 +1388,7 @@ class Migrator:
     def run(self, records: Sequence[Dict[str, Any]], limit: int = 0, dry_run: bool = False) -> Dict[str, Any]:
         """Move these records (each must be mig_pending), at most `xvc_parallel` at a time."""
         # a dry run changes nothing, so it does not settle earlier moves either (`migrate reconcile` does)
-        self._in_flight = [] if dry_run else [{"rec": r, "task": r["task_moref"]}
+        self._in_flight = [] if dry_run else [r if "phase" in r else {"rec": r, "task": r["task_moref"]}
                                               for r in self.reconcile(follow=True)]
         queue = [r for r in records if r["state"] == st.M_PENDING]
         if limit:
@@ -1181,6 +1420,10 @@ class Migrator:
             if self.stopping:
                 self._queue = []
             for item in list(self._in_flight):
+                if item.get("phase"):
+                    if self._clone_step(item):
+                        self._in_flight.remove(item)
+                    continue
                 rec = self.store.get_migration(item["rec"]["id"]) or item["rec"]
                 try:
                     info = self.svim.task_info(item["task"])
@@ -1245,9 +1488,12 @@ class Migrator:
                                                      " ({})".format(h["detail"]) if h["detail"] else ""))
             return
         if dry_run:
-            self.log("  -  {} would move to {} / {} / {} on {} ({})".format(
-                rec["vm_name"], summary["cluster"], summary["pool"], summary["folder"] or "(root)",
+            self.log("  -  {} would {} to {} / {} / {} on {} ({})".format(
+                rec["vm_name"], "be cloned" if summary.get("mode") == "clone" else "move", summary["cluster"], summary["pool"], summary["folder"] or "(root)",
                 summary["datastore"], summary["policy"]))
+            return
+        if summary.get("mode") == "clone":
+            self._clone_submit(rec, spec, summary)
             return
         # write-ahead: the record says "migrating" before vCenter is asked, so a crash can never
         # leave a VM moving with no record of it
@@ -1322,7 +1568,7 @@ def overview(store: st.Store, pg_map_path: str, landing_map_path: str) -> Dict[s
         records.append({k: r.get(k) for k in ("id", "src_moref", "vm_name", "src_folder", "state", "placement",
                                               "target_moref", "progress", "attempts", "message", "updated_at",
                                               "landed_at", "post_check", "discovered", "selected", "queued",
-                                              "wave", "namespace", "handed_off_at")}
+                                              "wave", "namespace", "handed_off_at", "plan")}
                        | {"holds": [dict(h, title=eligibility.cause(h["code"])["title"]) for h in hs],
                           "blocked": bool(eligibility.mig_blocking(hs))})
     waves: Dict[int, Dict[str, int]] = {}

@@ -1788,6 +1788,7 @@ def cmd_migrate(args) -> int:
             placement = xvc.resolve_placement(store.get_meta(xvc.META_CATALOG) or {}, cluster=args.cluster,
                                               pool=args.pool, vm_folder=args.vm_folder, host=args.host,
                                               datastore=args.datastore, policy=args.policy)
+            placement["mode"] = args.mode or "move"
             done, refused = xvc.place(store, recs, placement)
             log("placed {} VM(s) on {} / {} / {} -> {} ({})".format(done, placement["cluster"], placement["pool"],
                                                                      placement["folder"], placement["datastore"],
@@ -2020,6 +2021,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--host", help="place: ESXi host (needed when the cluster's DRS is off)")
     sp.add_argument("--datastore", help="place: datastore for the VM home and every disk")
     sp.add_argument("--policy", help="place: storage policy for the VM home and every disk")
+    sp.add_argument("--mode", choices=["move", "clone"], help="place: move the VM (default), or clone it and keep the "
+                                                             "original, shut down")
     sp.add_argument("--folder-map", help="folder map (destination folder -> namespace; default folder-map.csv "
                                          "next to the config)")
     sp.add_argument("--map", help="network map (default portgroup-map.csv next to the config)")

@@ -216,6 +216,13 @@ Read `README.md` for usage and `LAB-GUIDE.md` for the lab runbook.
     the later jobs; `migrate_run` and `migrate_reconcile` need `confirm: true` and take the WorkspaceLock; Stop on a run
     stops new submits only. Holds from the last check/run are kept in meta `xvc_last_check` and dropped for a
     record whose placement changes (never a stale verdict). `ui_stress --only migrate` drives the whole page.
+  - **Clone mode** (landing map `mode`, user 2026-12-16): the original's guest is shut down (VM Tools; never forced,
+    `xvc_shutdown_timeout_seconds`), cold-cloned with the same MACs and an extraConfig marker naming it
+    (`CLONE_MARKER`), the clone powered on only if the original ran, the original annotated and kept powered off.
+    Phases in `plan.phase` (shutdown/clone/poweron/done) drive reconcile. A clone is found by name in its landing
+    folder **and** its marker, never by name alone. Any failure before a complete clone powers the original back on
+    (if the tool shut it down) and names a partial clone for a person; the tool never deletes a VM. Validate lists
+    the kept originals.
   - **Hand-off is automatic and idempotent**: after a move (and after `verify`) every `mig_verified` VM without
     `handed_off_at` is read on the VCF vCenter alone, selected with its staged namespace/wave and staged into the
     queue; precheck and import are never started for it.
@@ -370,6 +377,12 @@ the lab (8.0U1+ source, VCF 9 target, separate SSO), fix the fake where reality 
 13. How long SPBM compliance reads OUT_OF_DATE/UNKNOWN after a move (sets `xvc_compliance_retries`).
 14. Whether a VM moved this way passes the Mobility Operator's import precheck like a native one.
 15. `recentTask` lists finished tasks too (the tool reads each task's state before calling a VM busy).
+16. Clone mode: `CloneVM_Task(folder, name, spec)` across vCenters takes `spec.location.service` like a relocate, and
+    `folder` is the *target* folder; `CheckClone_Task` honours it too.
+17. A clone may keep its original's MACs (`addressType: manual`, same `macAddress`) even outside the manual-MAC
+    range 00:50:56:00-3F -- vCenter may refuse generated-range MACs as manual ones.
+18. `ShutdownGuest` returns at once and the guest powers off later; `extraConfig` set in the clone spec survives
+    onto the clone (`vcfa.xvc.source`, how a clone is found again after a crash).
 
 ## Lab environment (fill in)
 

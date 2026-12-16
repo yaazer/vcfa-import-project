@@ -21,6 +21,8 @@ Fault injection, by VM name: FAKE_VC_XVC_FAIL="leg-app-000:pre_switchover,leg-db
   lost_task           the move succeeds but the task is never found again (aged out)
   wrong_policy_after  lands with disk 2000 on Bronze, a policy no namespace offers
   compliance_lag      the target reads OUT_OF_DATE compliance twice before COMPLIANT
+  shutdown_hang       ShutdownGuest is accepted but the guest never powers off (clone mode)
+  clone_fail          the clone task fails part-way and leaves a partial clone on the target (clone mode)
 Device oddities, by VM name: FAKE_VC_XVC_ODD="leg-app-000:encrypted,leg-db-001:snapshot"
   encrypted vtpm passthrough usb iso template managed ft shared rdm snapshot task_running
 """
@@ -133,6 +135,10 @@ def vm_config(inv: Dict[str, Any], vm: Dict[str, Any]) -> Dict[str, Any]:
         "version": "vmx-{}".format(str((detail.get("hardware") or {}).get("version", "VMX_19")).split("_")[-1]),
         "hardware": {"numCPU": (detail.get("cpu") or {}).get("count", 2),
                      "memoryMB": (detail.get("memory") or {}).get("size_MiB", 4096), "device": devices}}
+    if vm.get("_extra"):
+        cfg["extraConfig"] = [{"_typeName": "OptionValue", "key": k, "value": v} for k, v in vm["_extra"].items()]
+    if vm.get("_annotation"):
+        cfg["annotation"] = vm["_annotation"]
     if "encrypted" in odd:
         cfg["keyId"] = {"keyId": "k-1", "providerId": {"id": "legacy-kms"}}
     if "managed" in odd:
@@ -229,14 +235,26 @@ def check_spec(world: Optional[World], source_inv: Dict[str, Any], vm: Dict[str,
     return target, faults
 
 
-def land(world: World, source: Any, vm_id: str, target: Any, spec: Dict[str, Any]) -> str:
-    """The VM switches over: off the source, onto the target with a new moref."""
+def land(world: World, source: Any, vm_id: str, target: Any, spec: Dict[str, Any],
+         clone: Optional[Dict[str, Any]] = None) -> str:
+    """The VM switches over: off the source, onto the target with a new moref. With `clone` (the CloneVM_Task
+    arguments) the source keeps its VM and the target gets a copy: a new instance UUID, the clone spec's MACs,
+    its extraConfig and powered off (ASSUMED: a cross-vCenter cold clone)."""
     with world.lock:
         sinv, tinv = source.inventory, target.inventory
-        vm = sinv["vms"].pop(vm_id)
-        for members in list(sinv["folders"].values()) + list(sinv["clusters"].values()):
-            if vm_id in members:
-                members.remove(vm_id)
+        if clone is None:
+            vm = sinv["vms"].pop(vm_id)
+            for members in list(sinv["folders"].values()) + list(sinv["clusters"].values()):
+                if vm_id in members:
+                    members.remove(vm_id)
+        else:
+            vm = json.loads(json.dumps(sinv["vms"][vm_id]))
+            vm["name"] = clone.get("name") or vm["name"]
+            vm["power_state"] = "POWERED_OFF"
+            world.counter += 0
+            vm["_uuid"] = "c10ne000-{:04x}-4000-8000-{}".format(world.counter + 1, (vm.get("_uuid") or "x")[-12:])
+            vm["_detail"]["identity"] = {"instance_uuid": vm["_uuid"], "bios_uuid": vm["_uuid"]}
+            vm["_extra"] = {o.get("key"): o.get("value") for o in ((clone.get("config") or {}).get("extraConfig") or [])}
         world.counter += 1
         new_id = "vm-{}".format(9100000 + world.counter)
         pool, folder, host = _val(spec.get("pool")), _val(spec.get("folder")), _val(spec.get("host"))
@@ -250,6 +268,10 @@ def land(world: World, source: Any, vm_id: str, target: Any, spec: Dict[str, Any
             dev = edits.get(int(key))
             if dev:
                 nic["backing"] = {"type": "DISTRIBUTED_PORTGROUP", "network": dev["backing"]["port"]["portgroupKey"]}
+                if clone is not None:
+                    # a clone gets a generated MAC unless the spec pins one (addressType manual)
+                    nic["mac_address"] = dev.get("macAddress") if dev.get("addressType") == "manual" \
+                        else "00:50:56:bf:{:02x}:{:02x}".format(world.counter % 255, int(key) % 255)
         locators = {int(l["diskId"]): l for l in spec.get("disk") or []}
         policy = {"vm_home": next((p.get("profileId") for p in spec.get("profile") or []), None), "disks": {}}
         for key, disk in detail.get("disks", {}).items():
@@ -296,14 +318,28 @@ def _advance(server: Any, tid: str) -> Optional[Dict[str, Any]]:
             if t["outcome"] == "success":
                 if t["kind"] == "relocate":
                     t["result"] = _moref("VirtualMachine", land(server.world, server, t["vm"], t["target"], t["spec"]))
+                elif t["kind"] == "clone":
+                    t["result"] = _moref("VirtualMachine", land(server.world, server, t["vm"], t["target"],
+                                                                t["spec"]["location"], clone=t["spec"]))
+                elif t["kind"] == "poweron":
+                    vm = t["server_inv"]["vms"].get(t["vm"])
+                    if vm:
+                        vm["power_state"] = "POWERED_ON"
                 t["state"] = "success"
             else:
+                if t["kind"] == "clone" and t.get("partial"):
+                    # a clone that fails part-way can leave its half-made copy behind (ASSUMED)
+                    land(server.world, server, t["vm"], t["target"], t["spec"]["location"], clone=t["spec"])
                 t["state"], t["error"] = "error", t["outcome_error"]
-        elif t["outcome"] != "success" and t["polls"] * 2 >= t["steps"] and t["kind"] == "relocate":
-            t["state"], t["error"] = "error", t["outcome_error"]       # fails before switchover
+        elif t["outcome"] != "success" and t["polls"] * 2 >= t["steps"] and t["kind"] in ("relocate", "clone"):
+            if t["kind"] == "clone" and t.get("partial"):
+                land(server.world, server, t["vm"], t["target"], t["spec"]["location"], clone=t["spec"])
+                t["partial"] = False
+            t["state"], t["error"] = "error", t["outcome_error"]       # fails before switchover / mid-copy
     info: Dict[str, Any] = {"_typeName": "TaskInfo", "key": tid, "task": _moref("Task", tid),
-                            "descriptionId": "VirtualMachine.relocate" if t["kind"] == "relocate"
-                            else "VirtualMachineProvisioningChecker.checkRelocate",
+                            "descriptionId": {"relocate": "VirtualMachine.relocate", "clone": "VirtualMachine.clone",
+                                              "poweron": "VirtualMachine.powerOn"}.get(
+                                t["kind"], "VirtualMachineProvisioningChecker.check"),
                             "entity": _moref("VirtualMachine", t["vm"]), "state": t["state"],
                             "progress": t["progress"], "cancelable": True}
     if t["state"] == "success" and "result" in t:
@@ -389,6 +425,10 @@ def handle(h: Any, method: str) -> None:
             _send(h, 200, vm_config(inv, vm))
             return
         if method == "GET" and op == "runtime":
+            if vm.get("_shutdown_polls"):
+                vm["_shutdown_polls"] -= 1
+                if not vm["_shutdown_polls"]:
+                    vm["power_state"] = "POWERED_OFF"
             _send(h, 200, {"_typeName": "VirtualMachineRuntimeInfo", "host": _moref("HostSystem", vm["_detail"]["host"]),
                            "powerState": {"POWERED_ON": "poweredOn", "POWERED_OFF": "poweredOff"}.get(
                                vm["power_state"], "suspended"), "connectionState": "connected"})
@@ -403,6 +443,46 @@ def handle(h: Any, method: str) -> None:
             if "task_running" in odd:
                 running.append(_moref("Task", "task-busy"))
             _send(h, 200, running)
+            return
+        if method == "POST" and op == "ShutdownGuest":
+            if vm["power_state"] != "POWERED_ON" or vm.get("_tools") != "RUNNING":
+                _fault(h, "ToolsUnavailable", "VMware Tools is not running in the guest")
+                return
+            if "shutdown_hang" not in fail.get(vm["name"], []):
+                vm["_shutdown_polls"] = 2          # powers off a couple of runtime reads later
+            _send(h, 204, None)
+            return
+        if method == "POST" and op == "PowerOnVM_Task":
+            tid = _new_task(server, "poweron", moid, 1, "success", server_inv=inv)
+            _send(h, 200, _moref("Task", tid))
+            return
+        if method == "POST" and op == "ReconfigVM_Task":
+            spec = body.get("spec") or {}
+            if "annotation" in spec:
+                vm["_annotation"] = spec["annotation"]
+            tid = _new_task(server, "reconfig", moid, 1, "success")
+            _send(h, 200, _moref("Task", tid))
+            return
+        if method == "POST" and op == "CloneVM_Task":
+            spec = body.get("spec") or {}
+            location = spec.get("location") or {}
+            target, faults = check_spec(getattr(server, "world", None), inv, vm, dict(location, folder=body.get("folder")))
+            hard = [f for f in faults if f[0] in ("InvalidArgument", "InvalidDeviceSpec")]
+            if hard:
+                _fault(h, hard[0][0], hard[0][1])
+                return
+            if vm["power_state"] != "POWERED_OFF":
+                faults.append(("InvalidPowerState", "the tool clones cold: the source must be powered off"))
+            name_fail = fail.get(vm["name"], [])
+            outcome, err, partial = "success", None, False
+            if faults:
+                outcome, err = "error", faults[0]
+            elif "clone_fail" in name_fail:
+                outcome, err, partial = "error", ("NetworkCopyFault", "Failed to copy one or more of the disks."), True
+            spec = dict(spec, name=body.get("name"), location=dict(location, folder=body.get("folder")))
+            tid = _new_task(server, "clone", moid, 10 if "slow" in name_fail else 3, outcome, target=target, spec=spec,
+                            outcome_error=err, partial=partial)
+            _send(h, 200, _moref("Task", tid))
             return
         if method == "POST" and op == "RelocateVM_Task":
             spec = body.get("spec") or {}
@@ -424,13 +504,16 @@ def handle(h: Any, method: str) -> None:
                 server.vim_tasks[tid]["lost"] = True
             _send(h, 200, _moref("Task", tid))
             return
-    if kind == "VirtualMachineProvisioningChecker" and op == "CheckRelocate_Task" and method == "POST":
+    if kind == "VirtualMachineProvisioningChecker" and op in ("CheckRelocate_Task", "CheckClone_Task") and method == "POST":
         vm_id = _val(body.get("vm"))
         vm = _find_vm(inv, vm_id)
         if vm is None:
             _fault(h, "ManagedObjectNotFound", "no such VM {}".format(vm_id))
             return
-        _target, faults = check_spec(getattr(server, "world", None), inv, vm, body.get("spec") or {})
+        spec = body.get("spec") or {}
+        if op == "CheckClone_Task":
+            spec = dict(spec.get("location") or {}, folder=body.get("folder"))
+        _target, faults = check_spec(getattr(server, "world", None), inv, vm, spec)
         if "check_error" in fail.get(vm["name"], []):
             faults.append(("CpuIncompatible", "The virtual machine requires hardware features that are unsupported "
                            "or disabled on the target host"))
