@@ -1986,6 +1986,107 @@ def discovery_report(summary: Dict[str, Any], rec: Dict[str, Any], limit: int = 
     return lines
 
 
+def run_discovery(open_store: Callable[[], Any], client: Any, server: str, user: str,
+                  flags: Dict[str, bool], *, power_state: Optional[str], concurrency: int,
+                  allow_mass_removal: bool = False, progress: Optional[Callable[[int, int], None]] = None,
+                  log: Callable[[str], None] = lambda _m: None) -> Dict[str, Any]:
+    """One discovery pass against the workspace's (target) vCenter, the same for the CLI and
+    the console: connect, read, upsert, reconcile, record. `open_store` returns a context
+    manager yielding the Store (the console opens its own per job; the CLI wraps the one it
+    has), entered only around the database work so a long vCenter read holds no store.
+    Reconcile runs before meta "vcenter" moves to this server: it tells which vCenter the
+    cache came from."""
+    from .vcenter import discover
+    fetched = {"tools": flags["with_tools"], "placement": flags["with_placement"],
+               "tags": flags["with_tags"], "storage": flags["with_storage_compliance"]}
+    extras: Dict[str, Any] = {}
+    try:
+        client.connect()
+        with open_store() as store:
+            policy_namespaces = store.namespaces()
+        vms = discover(client, power_state=power_state, concurrency=concurrency, progress=progress,
+                       log=log, extras=extras, policy_namespaces=policy_namespaces,
+                       **{p: flags[p] for p in DISCOVERY_PHASES})
+        with open_store() as store:
+            summary = store.upsert_discovered(vms, fetched=fetched)
+            rec = reconcile_discovery(store, client, vms, server, power_state=power_state,
+                                      concurrency=concurrency, allow_mass_removal=allow_mass_removal, log=log)
+            record_discovery(store, server, extras, phases=dict(flags))
+            store.set_meta("vcenter", server)
+            store.set_meta("vcenter_user", user)
+            store.set_meta("discovered_at", time.strftime("%Y-%m-%d %H:%M:%S"))
+            counts = store.discovered_counts()
+            kept_namespaces = store.get_meta("vc_namespaces")
+            stamps = store.get_meta("vc_phase_read_at") or {}
+            policy_lines = storage_policy_report(store) if flags["with_storage_compliance"] else []
+    finally:
+        client.close()
+    return {"vms": vms, "summary": summary, "rec": rec, "counts": counts, "extras": extras,
+            "kept_namespaces": kept_namespaces, "stamps": stamps, "policy_lines": policy_lines,
+            "flags": dict(flags), "server": server}
+
+
+def discovery_summary_lines(result: Dict[str, Any], readiness_hint: str = "`readiness`") -> List[str]:
+    """What a discovery pass says when it ends -- CLI and console log alike."""
+    from .vcenter import storage_compliance_ok
+    vms, summary, rec, flags = result["vms"], result["summary"], result["rec"], result["flags"]
+    stamps, extras, counts = result["stamps"], result["extras"], result["counts"]
+    lines = ["", "discovered {} VM(s) from {} (added {}, refreshed {})".format(
+        len(vms), result["server"], summary["added"], summary["updated"])]
+    lines.extend(discovery_report(summary, rec))
+    lines.append("  inventory cache now holds {} VM(s), {} selected".format(counts["total"], counts["selected"]))
+    no_nics = sum(1 for v in vms if not v.nics)
+    if no_nics:
+        lines.append("  {} VM(s) have no network adapters".format(no_nics))
+    if flags["with_tools"]:
+        stale = sum(1 for v in vms if "running" not in (v.tools_status or "").lower())
+        if stale:
+            lines.append("  {} VM(s) are not running VM Tools (likely precheck failures)".format(stale))
+    else:
+        lines.append("  VM Tools not checked this pass -- each VM keeps its last known status"
+                     + (" (last read {})".format(stamps["with_tools"]) if stamps.get("with_tools") else ""))
+    if flags["with_storage_compliance"]:
+        noncompliant = sum(1 for v in vms if not storage_compliance_ok(v.facts.get("storage_compliance")))
+        if noncompliant:
+            lines.append("  {} VM(s) not known COMPLIANT/NOT_APPLICABLE on storage policy -- held back from "
+                         "precheck and import until fixed (storage_compliance_enforce); see {}"
+                         .format(noncompliant, readiness_hint))
+        lines.extend(result["policy_lines"])
+    else:
+        lines.append("  storage-policy compliance not read this pass -- VMs keep their last known verdict"
+                     + (" (last read {})".format(stamps["with_storage_compliance"])
+                        if stamps.get("with_storage_compliance") else "")
+                     + "; a VM discovered only now has none and is held back until a full discover")
+    if flags["with_namespaces"] and extras.get("namespaces") is None:
+        kept = result["kept_namespaces"]
+        if kept and kept.get("namespaces"):
+            lines.append("  vCenter could not be asked for its namespace list this time (older vCenter, or no "
+                         "System.Read privilege); keeping the {} namespace(s) from the last time it could"
+                         .format(len(kept["namespaces"])))
+        else:
+            lines.append("  vCenter could not be asked for its namespace list (older vCenter, or no System.Read "
+                         "privilege); namespace suggestions fall back to the Supervisor and your kubeconfig")
+    if (flags["with_namespaces"] and flags["with_subnets"] and extras.get("subnets") is None
+            and extras.get("namespaces")):
+        lines.append("  vCenter could not be asked for any namespace's subnet list; subnet suggestions "
+                     "fall back to the Supervisor")
+    return lines
+
+
+def discovery_counts(result: Dict[str, Any]) -> Dict[str, Any]:
+    """The numbers a discovery job returns (console job result)."""
+    vms, summary, rec, counts = result["vms"], result["summary"], result["rec"], result["counts"]
+    return {"discovered": len(vms), "added": summary["added"], "updated": summary["updated"],
+            "total": counts["total"], "selected": counts["selected"],
+            "no_nics": sum(1 for v in vms if not v.nics),
+            "tools_not_running": sum(1 for v in vms if result["flags"]["with_tools"]
+                                     and "running" not in (v.tools_status or "").lower()),
+            "renamed": len(summary["renamed"]), "moved": len(summary["moved"]),
+            "drifted": summary["drifted"], "precheck_cleared": summary["precheck_cleared"],
+            "removed": len(rec["removed"]), "queue_skipped": len(rec["skipped"]),
+            "untouched": len(rec["untouched"]), "unconfirmed": rec["unconfirmed"], "held": rec["held"]}
+
+
 def vcenter_portgroups(store: st.Store) -> Dict[str, Any]:
     """Portgroups to suggest while mapping: every network vCenter listed at the
     last discovery, plus any a discovered VM uses; with how many (selected) VMs

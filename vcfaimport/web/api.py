@@ -8,6 +8,7 @@ only reads or edits the local state store runs inline.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import os
@@ -50,8 +51,8 @@ from ..discovery import (
 )
 from ..engine import STAGE_IMPORT, STAGE_PRECHECK, Engine
 from ..kube import Kubectl
-from ..vcenter import (ENV_PASSWORD, ENV_SERVER, ENV_USER, VCenterClient, VCenterError, discover,
-                       storage_compliance_checker, storage_compliance_ok, storage_policy_checker)
+from ..vcenter import (ENV_PASSWORD, ENV_SERVER, ENV_USER, VCenterClient, VCenterError,
+                       storage_compliance_checker, storage_policy_checker)
 from .jobs import FAILED, STOPPED, WARNING, Job, JobManager
 
 
@@ -962,94 +963,26 @@ class WebApp:
                 job.log("warning: TLS verification disabled")
             client = VCenterClient(server, user, password, insecure=insecure,
                                    timeout=timeout, log=job.log)
-            try:
-                client.connect()
-                extras: Dict[str, Any] = {}
+
+            @contextlib.contextmanager
+            def open_store():
                 with self._job_workspace(job) as ws:
-                    queued_namespaces = ws.store.namespaces()
-                vms = discover(client, progress=lambda d, t: job.set_progress(
-                    d, t, "VM details read"), log=job.log, extras=extras,
-                    policy_namespaces=queued_namespaces, **opts)
-                with self._job_workspace(job) as ws:
-                    summary = ws.store.upsert_discovered(vms, fetched={
-                        "tools": opts["with_tools"], "placement": opts["with_placement"],
-                        "tags": opts["with_tags"], "storage": opts["with_storage_compliance"]})
-                    # before meta "vcenter" moves to this server: it tells which vCenter the cache came from
-                    rec = service.reconcile_discovery(
-                        ws.store, client, vms, server, power_state=opts["power_state"],
-                        concurrency=opts["concurrency"], allow_mass_removal=allow_mass_removal, log=job.log)
-                    service.record_discovery(ws.store, server, extras,
-                                             phases={p: opts[p] for p in service.DISCOVERY_PHASES})
-                    ws.store.set_meta("vcenter", server)
-                    ws.store.set_meta("vcenter_user", user)
-                    ws.store.set_meta("discovered_at", _local_now())
-                    counts = ws.store.discovered_counts()
-                    kept_namespaces = ws.store.get_meta("vc_namespaces")
-                    stamps = ws.store.get_meta("vc_phase_read_at") or {}
-                    policy_lines = (service.storage_policy_report(ws.store)
-                                    if opts["with_storage_compliance"] else [])
-            finally:
-                client.close()
+                    yield ws.store
+
+            result = service.run_discovery(
+                open_store, client, server, user, flags, power_state=opts["power_state"],
+                concurrency=opts["concurrency"], allow_mass_removal=allow_mass_removal,
+                progress=lambda d, t: job.set_progress(d, t, "VM details read"), log=job.log)
             # A fresh vc_namespaces/vc_networks snapshot just landed: drop the
             # in-memory suggestion caches so the mapping dropdowns see it on
             # their next look, not up to 120s later.
             self._ns_cache = None
             self._subnet_cache = None
-            job.log("")
-            job.log("discovered {} VM(s) from {} (added {}, refreshed {})".format(
-                len(vms), server, summary["added"], summary["updated"]))
-            for line in service.discovery_report(summary, rec):
+            for line in service.discovery_summary_lines(result, readiness_hint="Readiness"):
                 job.log(line)
-            no_nics = sum(1 for v in vms if not v.nics)
-            stale = sum(1 for v in vms if opts["with_tools"]
-                        and "running" not in (v.tools_status or "").lower())
-            if no_nics:
-                job.log("  {} VM(s) have no network adapters".format(no_nics))
-            if stale:
-                job.log("  {} VM(s) are not running VM Tools (likely precheck failures)".format(stale))
-            elif not opts["with_tools"]:
-                job.log("  VM Tools not checked this pass -- each VM keeps its last known status"
-                        + (" (last read {})".format(stamps["with_tools"]) if stamps.get("with_tools") else ""))
-            if opts["with_storage_compliance"]:
-                noncompliant = sum(1 for v in vms if not storage_compliance_ok(v.facts.get("storage_compliance")))
-                if noncompliant:
-                    job.log("  {} VM(s) not known COMPLIANT/NOT_APPLICABLE on storage policy -- held "
-                            "back from precheck and import until fixed (storage_compliance_enforce); "
-                            "see Readiness".format(noncompliant))
-                for line in policy_lines:
-                    job.log(line)
-            else:
-                job.log("  storage-policy compliance not read this pass -- VMs keep their last known verdict"
-                        + (" (last read {})".format(stamps["with_storage_compliance"])
-                           if stamps.get("with_storage_compliance") else "")
-                        + "; a VM discovered only now has none and is held back until a full discover")
-            if opts["with_namespaces"]:
-                ns = extras.get("namespaces")
-                if ns is not None:
-                    pass     # said above, by name, as it was read (vcenter.read_namespace_catalog)
-                elif kept_namespaces and kept_namespaces.get("namespaces"):
-                    job.log("  vCenter could not be asked for its namespace list this time (older vCenter, "
-                            "or no System.Read privilege); keeping the {} namespace(s) from the last time "
-                            "it could".format(len(kept_namespaces["namespaces"])))
-                else:
-                    job.log("  vCenter could not be asked for its namespace list (older vCenter, or no "
-                            "System.Read privilege); namespace suggestions fall back to the Supervisor "
-                            "and your kubeconfig")
-                if opts["with_subnets"]:
-                    sn = extras.get("subnets")
-                    if sn is not None:
-                        pass     # said above, per namespace
-                    elif extras.get("namespaces"):
-                        job.log("  vCenter could not be asked for any namespace's subnet list; subnet "
-                                "suggestions fall back to the Supervisor")
-            return {"discovered": len(vms), "added": summary["added"],
-                    "updated": summary["updated"], "total": counts["total"],
-                    "selected": counts["selected"], "no_nics": no_nics, "tools_not_running": stale,
-                    "renamed": len(summary["renamed"]), "moved": len(summary["moved"]),
-                    "drifted": summary["drifted"], "precheck_cleared": summary["precheck_cleared"],
-                    "removed": len(rec["removed"]), "queue_skipped": len(rec["skipped"]),
-                    "untouched": len(rec["untouched"]), "unconfirmed": rec["unconfirmed"],
-                    "held": rec["held"], "status": WARNING if rec["held"] else None}
+            out = service.discovery_counts(result)
+            out["status"] = WARNING if out["held"] else None
+            return out
 
         return self._start("discover", "Discover {}".format(server), params, run)
 

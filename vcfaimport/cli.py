@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import sys
 import time
@@ -312,7 +313,6 @@ def cmd_discover(args) -> int:
 
     client = VCenterClient(server, user, password, insecure=args.insecure,
                            timeout=args.timeout, log=log)
-    extras: Dict[str, Any] = {}
     power_state = "POWERED_ON" if args.powered_on else None
     flags = service.discovery_flags(
         args.profile, no_tools=args.no_tools, no_placement=args.no_placement,
@@ -321,90 +321,12 @@ def cmd_discover(args) -> int:
     if args.profile != "full":
         skipped = [p[len("with_"):] for p in service.DISCOVERY_PHASES if not flags[p]]
         log("profile '{}': skipping {}".format(args.profile, ", ".join(skipped) or "nothing"))
-    try:
-        client.connect()
-        vms = discover(
-            client,
-            power_state=power_state,
-            with_tools=flags["with_tools"],
-            with_placement=flags["with_placement"],
-            with_tags=flags["with_tags"],
-            with_namespaces=flags["with_namespaces"],
-            with_subnets=flags["with_subnets"],
-            with_storage_compliance=flags["with_storage_compliance"],
-            policy_namespaces=store.namespaces(),
-            concurrency=args.concurrency,
-            progress=progress,
-            log=log,
-            extras=extras,
-        )
-        summary = store.upsert_discovered(vms, fetched={
-            "tools": flags["with_tools"], "placement": flags["with_placement"],
-            "tags": flags["with_tags"], "storage": flags["with_storage_compliance"]})
-        # before meta "vcenter" moves to this server: it tells which vCenter the cache came from
-        rec = service.reconcile_discovery(store, client, vms, server, power_state=power_state,
-                                          concurrency=args.concurrency,
-                                          allow_mass_removal=args.allow_mass_removal, log=log)
-    finally:
-        client.close()
-
-    service.record_discovery(store, server, extras, phases=flags)
-    store.set_meta("vcenter", server)
-    store.set_meta("vcenter_user", user)
-    store.set_meta("discovered_at", time.strftime("%Y-%m-%d %H:%M:%S"))
-    counts = store.discovered_counts()
-    log("")
-    log("discovered {} VM(s) from {} (added {}, refreshed {})".format(
-        len(vms), server, summary["added"], summary["updated"]))
-    for line in service.discovery_report(summary, rec):
+    result = service.run_discovery(
+        lambda: contextlib.nullcontext(store), client, server, user, flags,
+        power_state=power_state, concurrency=args.concurrency,
+        allow_mass_removal=args.allow_mass_removal, progress=progress, log=log)
+    for line in service.discovery_summary_lines(result):
         log(line)
-    log("  inventory cache now holds {} VM(s), {} selected".format(
-        counts["total"], counts["selected"]))
-    no_nics = sum(1 for v in vms if not v.nics)
-    if no_nics:
-        log("  {} VM(s) have no network adapters".format(no_nics))
-    stamps = store.get_meta("vc_phase_read_at") or {}
-    if flags["with_tools"]:
-        stale = sum(1 for v in vms if "running" not in (v.tools_status or "").lower())
-        if stale:
-            log("  {} VM(s) are not running VM Tools (likely precheck failures)".format(stale))
-    else:
-        log("  VM Tools not checked this pass -- each VM keeps its last known status"
-            + (" (last read {})".format(stamps["with_tools"]) if stamps.get("with_tools") else ""))
-    if flags["with_storage_compliance"]:
-        from .vcenter import storage_compliance_ok
-        noncompliant = sum(1 for v in vms if not storage_compliance_ok(v.facts.get("storage_compliance")))
-        if noncompliant:
-            log("  {} VM(s) not known COMPLIANT/NOT_APPLICABLE on storage policy -- held back from "
-                "precheck and import until fixed (storage_compliance_enforce); see `readiness`"
-                .format(noncompliant))
-        for line in service.storage_policy_report(store):
-            log(line)
-    else:
-        log("  storage-policy compliance not read this pass -- VMs keep their last known verdict"
-            + (" (last read {})".format(stamps["with_storage_compliance"])
-               if stamps.get("with_storage_compliance") else "")
-            + "; a VM discovered only now has none and is held back until a full discover")
-    if flags["with_namespaces"]:
-        ns = extras.get("namespaces")
-        if ns is not None:
-            pass     # said above, by name, as it was read (vcenter.read_namespace_catalog)
-        else:
-            kept = store.get_meta("vc_namespaces")
-            if kept and kept.get("namespaces"):
-                log("  vCenter could not be asked for its namespace list this time (older vCenter, or no "
-                    "System.Read privilege); keeping the {} namespace(s) from the last time it could"
-                    .format(len(kept["namespaces"])))
-            else:
-                log("  vCenter could not be asked for its namespace list (older vCenter, or no System.Read "
-                    "privilege); namespace suggestions fall back to the Supervisor and your kubeconfig")
-        if flags["with_subnets"]:
-            sn = extras.get("subnets")
-            if sn is not None:
-                pass     # said above, per namespace
-            elif extras.get("namespaces"):
-                log("  vCenter could not be asked for any namespace's subnet list; subnet suggestions "
-                    "fall back to the Supervisor")
     log("")
     log("Next: `browse` to look around, `pick` for a clickable list, or")
     log("      `select --cluster ... --name ...` to choose non-interactively")
