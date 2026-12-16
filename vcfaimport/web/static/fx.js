@@ -268,6 +268,10 @@ const FX = (() => {
     for (const s of ['pending', 'precheck_running', 'precheck_passed', 'precheck_failed', 'importing', 'awaiting_commit',
       'committed', 'failed', 'rolling_back', 'rollback_failed', 'rolled_back', 'skipped']) colors[s] = get('--s-' + s);
     colors.discovered = get('--faint');
+    // the legacy vCenter's particles: theme tokens only, so every theme and skin colours them
+    colors.x_idle = colors.discovered; colors.x_original = colors.discovered;
+    colors.x_to_move = get('--accent-2'); colors.x_cloning = get('--accent-2');
+    colors.x_moving = get('--accent'); colors.x_landed = get('--accent'); colors.x_failed = colors.failed;
     colors.accent = get('--accent');
     colors.accent2 = get('--accent-2');
     colors.line = get('--line-2');
@@ -321,8 +325,19 @@ const FX = (() => {
     importing: 'import', awaiting_commit: 'import', rolling_back: 'import', committed: 'vcfa',
     failed: 'attn', precheck_failed: 'attn', rolled_back: 'attn', rollback_failed: 'attn',
   };
+  // With a legacy vCenter in the campaign the stream starts two lanes earlier: VMs wait on the legacy vCenter, cross
+  // in the vMotion lane, and land on the VCF vCenter before the import stages. A clone leaves a hollow ghost behind
+  // (its original, kept powered off) while its copy -- a second colour -- flows on.
+  const LANES_X = [
+    { id: 'legacy', label: 'Legacy vCenter' }, { id: 'vmotion', label: 'vMotion / clone' }, { id: 'vcenter', label: 'VCF vCenter' },
+    { id: 'queued', label: 'Queued' }, { id: 'precheck', label: 'Precheck' }, { id: 'import', label: 'Import' }, { id: 'vcfa', label: 'VCF Automation' },
+  ];
+  Object.assign(LANE_OF, { x_idle: 'legacy', x_to_move: 'legacy', x_original: 'legacy', x_moving: 'vmotion', x_cloning: 'vmotion',
+    x_landed: 'vcenter', x_failed: 'attn' });
+  const X_KEYS = { idle: 'x_idle', to_move: 'x_to_move', originals: 'x_original', moving: 'x_moving', cloning: 'x_cloning',
+    landed: 'x_landed', failed: 'x_failed' };
   const ORDER = Object.keys(LANE_OF);
-  const MOVING = new Set(['precheck_running', 'importing', 'rolling_back']);
+  const MOVING = new Set(['precheck_running', 'importing', 'rolling_back', 'x_moving', 'x_cloning']);
   const ST = { canvas: null, ctx: null, w: 0, h: 0, dpr: 1, dots: [], id: 1, unit: 1, lanes: [], sparks: [], size: 6,
     counts: {}, animating: false, ro: null, host: null };
   const stats = { frames: 0, drawMs: 0, dots: 0 };
@@ -340,6 +355,10 @@ const FX = (() => {
   function streamCounts(d) {
     const c = Object.assign({}, d.counts || {});
     c.discovered = Math.max(0, ((d.discovered || {}).total || 0) - (d.total || 0));
+    if (d.legacy) {
+      for (const k in X_KEYS) c[X_KEYS[k]] = d.legacy[k] || 0;
+      c.discovered = Math.max(0, c.discovered - (d.legacy.landed || 0));   // landed, not yet queued: counted as x_landed
+    }
     return c;
   }
   /** {by, lanes: [{id, label, total, done}], counts: {key: n}}; key = state, or lane|state when grouped. */
@@ -361,7 +380,7 @@ const FX = (() => {
     if (by === 'stage') {
       const c = streamCounts(d), counts = {};
       for (const s of ORDER) if (c[s]) counts[s] = c[s];
-      return { by, counts, lanes: LANES.map((l) => ({ id: l.id, label: l.label,
+      return { by, counts, legacy: !!d.legacy, lanes: (d.legacy ? LANES_X : LANES).map((l) => ({ id: l.id, label: l.label,
         total: ORDER.filter((s) => LANE_OF[s] === l.id).reduce((a, s) => a + (c[s] || 0), 0) })) };
     }
     groups.forEach((g) => { g.total = sumOf(g.counts); });
@@ -385,7 +404,8 @@ const FX = (() => {
     const compact = !!(opts && opts.compact);
     const m = streamModel(d);
     const staged = m.by === 'stage';
-    const attn = staged ? ['failed', 'precheck_failed', 'rolled_back'].reduce((a, s) => a + (m.counts[s] || 0), 0) : 0;
+    const attn = staged ? ['failed', 'precheck_failed', 'rolled_back', 'x_failed'].reduce((a, s) => a + (m.counts[s] || 0), 0) : 0;
+    const ghosts = staged ? m.counts.x_original || 0 : 0;
     const total = sumOf(m.counts);
     const unit = Math.max(1, Math.ceil(total / 1500));
     const hasApps = !!(d.apps && d.apps.length);
@@ -397,7 +417,7 @@ const FX = (() => {
         <div class="lanes" style="grid-template-columns:repeat(${m.lanes.length},minmax(0,1fr))">${m.lanes.map((l) => html`<div class="lane-h">
           <div class="ln-n" data-count="${l.total}" data-key="lane:${l.id}">${n(l.total)}</div><div class="ln-l" title="${l.label}">${l.label}</div>
           ${staged ? '' : html`<div class="ln-d">${pct(l.done, l.total)} done</div>`}</div>`)}</div>
-        <div class="stream-foot"><span>${!total ? 'Discover your vCenter to see the estate flow' : (unit > 1 ? 'each particle = ' + unit + ' VMs' : 'each particle is a VM')}</span>
+        <div class="stream-foot"><span>${!total ? 'Discover your vCenter to see the estate flow' : (unit > 1 ? 'each particle = ' + unit + ' VMs' : 'each particle is a VM')}${ghosts ? html` · <span title="A clone's original stays on the legacy vCenter, powered off">◌ ${plural(ghosts, 'original')} kept</span>` : ''}</span>
           <span class="stream-by" role="group" aria-label="Group the stream by"><span class="lbl">lanes</span>${choices.map(([k, l]) =>
             html`<button class="${m.by === k ? 'on' : ''}" data-fx="streamBy" data-k="${k}" aria-pressed="${m.by === k}">${l}</button>`)}</span>
           ${attn ? html`<span class="att">${plural(attn, 'VM')} need attention ↓</span>` : html`<span>${staged ? 'live' : 'by ' + m.by + ', colour = state'}</span>`}</div>
@@ -562,7 +582,7 @@ const FX = (() => {
     ctx.lineWidth = 1;
     ctx.setLineDash([2, 6]);
     const staged = !ST.model || ST.model.by === 'stage';
-    const nLanes = staged ? LANES.length : Math.max(1, ST.lanes.length);
+    const nLanes = staged ? (ST.model && ST.model.legacy ? LANES_X : LANES).length : Math.max(1, ST.lanes.length);
     for (let i = 1; i < nLanes; i++) {
       const x = (ST.w / nLanes) * i;
       ctx.beginPath(); ctx.moveTo(x, 70); ctx.lineTo(x, ST.lanes.length ? ST.lanes[0].y1 : ST.h - 60); ctx.stroke();
@@ -607,6 +627,13 @@ const FX = (() => {
       }
       const tw = moving && !lite ? 0.72 + 0.28 * Math.sin(t / 700 + d.ph) : 1;
       const pulse = moving && !lite && MOVING.has(d.state) ? 1 + 0.35 * Math.sin(t / 220 + d.ph) : 1;
+      if (d.state === 'x_original') {    // a clone's original, left behind: a hollow ghost
+        ctx.globalAlpha = Math.max(0, d.a * 0.55);
+        ctx.strokeStyle = colors.x_original || colors.discovered;
+        ctx.lineWidth = Math.max(1, r * 0.45);
+        ctx.beginPath(); ctx.arc(d.x, d.y, r * 0.9, 0, 6.2832); ctx.stroke();
+        continue;
+      }
       ctx.globalAlpha = Math.max(0, d.a * tw);
       ctx.fillStyle = colors[d.state] || colors.pending;
       ctx.beginPath(); ctx.arc(d.x, d.y, r * pulse, 0, 6.2832); ctx.fill();
@@ -614,7 +641,8 @@ const FX = (() => {
     ST.dots = survivors;
     // sparks: flow between lanes while a job runs, and the finale burst
     if (moving && !lite && M.busy && staged && ST.lanes.length > 4 && Math.random() < 0.5) {
-      const i = 1 + Math.floor(Math.random() * 3);
+      // sparks between the working lanes: with a legacy vCenter, also across the vMotion lane
+      const i = ST.model && ST.model.legacy ? Math.floor(Math.random() * 5) : 1 + Math.floor(Math.random() * 3);
       const a = ST.lanes[i], b = ST.lanes[i + 1];
       ST.sparks.push({ x: (a.x0 + a.x1) / 2, y: a.y1 - 8, tx: (b.x0 + b.x1) / 2, ty: b.y1 - 8, p: 0, v: 0.008 + Math.random() * 0.01, col: colors.accent });
     }

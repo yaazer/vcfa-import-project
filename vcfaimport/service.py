@@ -766,6 +766,39 @@ def wave_label(wave: int, name: str = "") -> str:
     return "Wave {}{}".format(wave, " · " + name if name else "")
 
 
+def legacy_stream_counts(store: st.Store) -> Optional[Dict[str, int]]:
+    """The legacy vCenter's share of the Migration Stream, or None when no legacy vCenter is part of the campaign.
+    A VM handed off to the import queue is counted there (vms), never twice. Kept originals of clones are counted
+    on their own: they stay on the legacy vCenter, powered off, while their copy flows on."""
+    src = (store.get_meta("xvc_source") or {}).get("server")
+    if not src:
+        return None
+    inventory = len(store.query_xvc_discovered(src_vc=src))
+    out = {"idle": 0, "to_move": 0, "moving": 0, "cloning": 0, "landed": 0, "failed": 0, "originals": 0,
+           "planned": 0}
+    for r in store.query_migrations():
+        if r["src_vc"] != src:
+            continue
+        out["planned"] += 1
+        clone = (r.get("plan") or r.get("placement") or {}).get("mode") == "clone"
+        state = r["state"]
+        if state in (st.M_PENDING, st.M_SKIPPED):
+            out["to_move"] += 1
+        elif state == st.M_MIGRATING:
+            out["cloning" if clone else "moving"] += 1
+            out["originals"] += int(clone)
+        elif state == st.M_FAILED:
+            out["failed"] += 1
+        elif state in st.MIG_ON_TARGET_STATES:
+            out["originals"] += int(clone)
+            if state == st.M_POST_FAILED:
+                out["failed"] += 1
+            elif not r.get("handed_off_at"):
+                out["landed"] += 1
+    out["idle"] = max(0, inventory - out["planned"])
+    return out
+
+
 def overview(store: st.Store, cfg: Config) -> Dict[str, Any]:
     """Everything the dashboard shows, in a handful of queries."""
     counts = store.counts()
@@ -776,6 +809,7 @@ def overview(store: st.Store, cfg: Config) -> Dict[str, Any]:
     live = store.query_batches(states=[st.B_APPLIED, st.B_RUNNING, st.B_ROLLING_BACK])
     failures = store.query_vms(states=list(FAILED_STATES), order="updated_at DESC", limit=8)
     return {
+        "legacy": legacy_stream_counts(store),
         "counts": counts,
         "total": total,
         "committed": counts.get(st.S_COMMITTED, 0),
