@@ -108,6 +108,15 @@ def _list(value, cast=str) -> Optional[List[Any]]:
         raise ApiError(400, "expected a list of {} values, got {!r}".format(cast.__name__, value))
 
 
+def _str_list(value) -> List[str]:
+    """A list of non-empty strings from a JSON body field; anything else is a 400."""
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
+        raise ApiError(400, "expected a list of strings")
+    return [x for x in (v.strip() for v in value) if x]
+
+
 def _int(value, default: Optional[int] = None, minimum: Optional[int] = None) -> Optional[int]:
     if value is None or value == "":
         return default
@@ -148,6 +157,10 @@ class WebApp:
         self.network_map_path = str(Path(network_map).expanduser() if network_map
                                     else base / "portgroup-map.csv")
         self.tag_map_path = str(Path(tag_map).expanduser() if tag_map else base / "tag-map.csv")
+        from .. import xvc as _xvc
+        self.pg_map_path = str(Path(self.folder_map_path).parent / _xvc.PG_MAP_NAME)   # beside the other maps
+        # cross-vCenter credentials typed on the migrate page: memory only, gone when the console stops
+        self._xvc_creds: Dict[str, Any] = {}
         self.verbose = verbose
         # One shared connection for request threads, serialised by a lock.
         # Jobs open their own (a connection is not shared across a long run).
@@ -180,6 +193,7 @@ class WebApp:
     def close(self) -> None:
         self._scheduler_stop.set()
         self._vc_creds = None
+        self._xvc_creds = {}
         self._ws.close()
 
     def _engine(self, cfg: Optional[Config] = None) -> Engine:
@@ -254,6 +268,7 @@ class WebApp:
             pending = self.store.conn.execute(
                 "SELECT COUNT(*) FROM approvals WHERE state=?", (access.PENDING,)).fetchone()[0]
             window = sch.next_open(self.store)
+            mig = self.store.migration_counts()
         active = self.jobs.active
         latest = self.jobs.list()[:1]
         return {
@@ -270,6 +285,9 @@ class WebApp:
             "latest_job": latest[0] if latest else None,
             "approvals_pending": pending,
             "next_window": window,
+            "migrations": {"total": sum(mig.values()), "moving": mig.get(st.M_MIGRATING, 0),
+                           "failed": mig.get(st.M_FAILED, 0) + mig.get(st.M_POST_FAILED, 0),
+                           "landed": sum(mig.get(x, 0) for x in st.MIG_ON_TARGET_STATES)},
             "me": current_user(),
         }
 
@@ -860,6 +878,291 @@ class WebApp:
                 return Path(tmp).read_bytes(), kind, name
             finally:
                 Path(tmp).unlink(missing_ok=True)
+
+    # ================================================================ cross-vCenter vMotion (xvc.py)
+    def migrate_overview(self, q, body) -> Dict[str, Any]:
+        from .. import xvc
+        with self.lock:
+            out = xvc.overview(self.store, self.pg_map_path)
+        src = out.get("source") or {}
+        mem = self._xvc_creds
+        out["creds"] = {"source_in_memory": bool(mem.get("source")), "target_in_memory": bool(mem.get("target")),
+                        "source_env": bool(os.environ.get(xvc.ENV_SOURCE_PASSWORD)),
+                        "target_env": bool(os.environ.get(ENV_PASSWORD)),
+                        "source_server": src.get("server") or os.environ.get(xvc.ENV_SOURCE_SERVER, ""),
+                        "source_user": src.get("user") or os.environ.get(xvc.ENV_SOURCE_USER, "")}
+        out["settings"] = {k: getattr(self.cfg, k) for k in ("xvc_parallel", "xvc_poll_interval_seconds",
+                                                             "xvc_task_timeout_minutes", "xvc_ds_headroom_pct",
+                                                             "xvc_compliance_retries", "xvc_compliance_retry_seconds")}
+        return out
+
+    def migrate_thumbprint(self, q, body) -> Dict[str, Any]:
+        """The VCF vCenter's certificate thumbprints, for the operator to compare before pinning."""
+        from .. import vijson
+        server = str(body.get("server") or "").strip()
+        if not server:
+            raise ApiError(400, "server is required")
+        try:
+            got = vijson.cert_thumbprints(server)
+        except OSError as exc:
+            raise ApiError(400, "could not read the certificate of {}: {}".format(server, exc)) from None
+        return {"server": server, "sha1": got.get("sha1", ""), "sha256": got.get("sha256", ""),
+                "plain_http": not got}
+
+    def migrate_pgmap_put(self, q, body) -> Dict[str, Any]:
+        from .. import xvc
+        rows = body.get("rows")
+        n = xvc.write_pg_map(self.pg_map_path, rows if rows is not None else [])
+        return {"saved": n, "path": self.pg_map_path}
+
+    def migrate_plan_add(self, q, body) -> Dict[str, Any]:
+        from .. import xvc
+        try:
+            with self.lock:
+                return xvc.add_to_plan(self.store, folders=_str_list(body.get("folders")),
+                                       names=_str_list(body.get("names")), morefs=_str_list(body.get("morefs")),
+                                       log=lambda m: None)
+        except xvc.XvcError as exc:
+            raise ApiError(400, str(exc)) from None
+
+    def _mig_records(self, body: Dict[str, Any]) -> List[Dict[str, Any]]:
+        ids = body.get("ids")
+        if not isinstance(ids, list) or not ids or not all(isinstance(i, int) and not isinstance(i, bool) for i in ids):
+            raise ApiError(400, "ids must be a non-empty list of migration record ids")
+        with self.lock:
+            return self.store.query_migrations(ids=ids)
+
+    def migrate_place(self, q, body) -> Dict[str, Any]:
+        from .. import xvc
+        recs = self._mig_records(body)
+        with self.lock:
+            cat = self.store.get_meta(xvc.META_CATALOG) or {}
+            placement = xvc.resolve_placement(cat, cluster=str(body.get("cluster") or ""), pool=body.get("pool") or None,
+                                              vm_folder=str(body.get("vm_folder") or ""), host=body.get("host") or None,
+                                              datastore=str(body.get("datastore") or ""),
+                                              policy=str(body.get("policy") or ""))
+            self.store.actor = self._actor()
+            done, refused = xvc.place(self.store, recs, placement)
+        return {"placed": done, "refused": refused, "placement": placement}
+
+    def migrate_skip(self, q, body) -> Dict[str, Any]:
+        changed, notes = 0, []
+        recs = self._mig_records(body)
+        with self.lock:
+            self.store.actor = self._actor()
+            for r in recs:
+                if r["state"] in (st.M_PENDING, st.M_FAILED):
+                    self.store.set_mig_state(r["id"], st.M_SKIPPED, message="skipped by {}".format(self._actor()))
+                    changed += 1
+                else:
+                    notes.append("{} is {}".format(r["vm_name"], r["state"]))
+        return {"changed": changed, "notes": notes}
+
+    def migrate_retry(self, q, body) -> Dict[str, Any]:
+        changed, notes = 0, []
+        recs = self._mig_records(body)
+        with self.lock:
+            self.store.actor = self._actor()
+            for r in recs:
+                if r["state"] in (st.M_FAILED, st.M_SKIPPED):
+                    self.store.set_mig_state(r["id"], st.M_PENDING, message="retry requested by {}".format(self._actor()))
+                    changed += 1
+                else:
+                    notes.append("{} is {}".format(r["vm_name"], r["state"]))
+        return {"changed": changed, "notes": notes}
+
+    def _xvc_creds_for(self, body: Dict[str, Any], need_source: bool = True) -> Dict[str, Any]:
+        """Source, target and locator credentials: typed now, else kept from the connect form, else the
+        environment / this workspace's saved credentials (never another workspace's)."""
+        from .. import xvc
+        mem = self._xvc_creds
+        out: Dict[str, Any] = {"insecure": bool(body.get("insecure", mem.get("insecure", False)))}
+
+        def pick(role: str, server_key: str, user_key: str, pass_key: str, fallback) -> Any:
+            typed = (body.get(server_key) or "").strip(), (body.get(user_key) or "").strip(), body.get(pass_key) or ""
+            if typed[2] and typed[0] and typed[1]:
+                return xvc.Creds(*typed)
+            kept = mem.get(role)
+            if kept and not typed[0]:
+                return xvc.Creds(kept["server"], kept["user"], kept["password"])
+            try:
+                with self.lock:
+                    return fallback(self.store, typed[0] or None, typed[1] or None, prompt=False)
+            except xvc.XvcError as exc:
+                raise ApiError(400, str(exc)) from None
+        if need_source:
+            out["source"] = pick("source", "source_server", "source_user", "source_password", xvc.source_creds)
+        vc = self._vc_creds or {}
+
+        def target_fallback(store, server, user, prompt=False):
+            if vc and not server:
+                return xvc.Creds(vc["server"], vc["user"], vc["password"])
+            return xvc.target_creds(store, server, user, prompt=prompt)
+        out["target"] = pick("target", "target_server", "target_user", "target_password", target_fallback)
+        loc_user = (body.get("locator_user") or "").strip() or None
+        loc_pass = body.get("locator_password") or ""
+        if loc_user and loc_pass:
+            out["locator"] = xvc.Creds(out["target"].server, loc_user, loc_pass)
+        elif mem.get("locator") and not loc_user:
+            k = mem["locator"]
+            out["locator"] = xvc.Creds(k["server"], k["user"], k["password"])
+        else:
+            try:
+                with self.lock:
+                    out["locator"] = xvc.locator_creds(self.store, out["target"], loc_user, prompt=False)
+            except xvc.XvcError:
+                out["locator"] = None
+        return out
+
+    def _xvc_migrator(self, ws: Any, creds: Dict[str, Any], log) -> Any:
+        from .. import xvc
+        from ..discovery import load_folder_map, load_network_map
+        fm = load_folder_map(self.folder_map_path) if Path(self.folder_map_path).is_file() else {}
+        nm = load_network_map(self.network_map_path) if Path(self.network_map_path).is_file() else None
+        pg = xvc.pg_map_from_rows(xvc.read_pg_map_rows(self.pg_map_path), where=self.pg_map_path)
+        return xvc.Migrator(ws.store, ws.cfg, src=creds["source"], tgt=creds["target"], locator=creds.get("locator"),
+                            insecure=creds["insecure"], folder_map=fm, network_map=nm, pg_map=pg, log=log)
+
+    def _job_migrate_connect(self, body: Dict[str, Any]) -> Job:
+        from .. import xvc
+        creds = self._xvc_creds_for(body)
+        thumb = (body.get("accept_thumbprint") or "").strip()
+        if not thumb:
+            raise ApiError(400, "compare the VCF vCenter's certificate thumbprint first, then send it as "
+                                "accept_thumbprint")
+
+        def run(job: Job) -> Dict[str, Any]:
+            with self._job_workspace(job) as ws:
+                try:
+                    out = xvc.connect(ws.store, creds["source"], creds["target"], accept_thumbprint=thumb,
+                                      locator_user=(creds["locator"].user if creds.get("locator") else None),
+                                      insecure=creds["insecure"], log=job.log)
+                except xvc.XvcError as exc:
+                    raise ApiError(400, str(exc)) from None
+            # kept for the other migrate jobs, in memory only
+            self._xvc_creds = {"insecure": creds["insecure"],
+                               **{r: {"server": c.server, "user": c.user, "password": c.password}
+                                  for r, c in (("source", creds["source"]), ("target", creds["target"]),
+                                               ("locator", creds.get("locator"))) if c}}
+            job.log("source {} registered; VCF vCenter {} pinned ({})".format(
+                out["source"]["server"], out["pin"]["server"], out["pin"]["thumbprint"]))
+            return {"source": out["source"]["server"], "target": out["pin"]["server"]}
+        return self._start("migrate_connect", "Connect the legacy vCenter",
+                           {"source": creds["source"].server, "target": creds["target"].server}, run)
+
+    def _job_migrate_inventory(self, body: Dict[str, Any]) -> Job:
+        from .. import xvc
+        creds = self._xvc_creds_for(body)
+
+        def run(job: Job) -> Dict[str, Any]:
+            rest = VCenterClient(creds["source"].server, creds["source"].user, creds["source"].password,
+                                 insecure=creds["insecure"], timeout=60, log=job.log)
+            with self._job_workspace(job) as ws:
+                src = (ws.store.get_meta(xvc.META_SOURCE) or {}).get("server")
+                if not src:
+                    raise ApiError(400, "connect the legacy vCenter first")
+                rest.connect()
+                try:
+                    rows = xvc.read_source_inventory(ws.store, rest, src, log=job.log)
+                finally:
+                    rest.close()
+            return {"vms": len(rows)}
+        return self._start("migrate_inventory", "Read the legacy vCenter's VMs", {"source": creds["source"].server}, run)
+
+    def _job_migrate_targets(self, body: Dict[str, Any]) -> Job:
+        from .. import xvc
+        creds = self._xvc_creds_for(body, need_source=False)
+        tgt = creds["target"]
+
+        def run(job: Job) -> Dict[str, Any]:
+            rest = VCenterClient(tgt.server, tgt.user, tgt.password, insecure=creds["insecure"], timeout=60, log=job.log)
+            vim = xvc.VimClient(tgt.server, tgt.user, tgt.password, insecure=creds["insecure"], log=job.log)
+            rest.connect()
+            vim.connect()
+            try:
+                cat = xvc.read_target_catalog(rest, vim, log=job.log)
+            finally:
+                rest.close()
+                vim.close()
+            cat["server"] = tgt.server
+            with self._job_workspace(job) as ws:
+                ws.store.set_meta(xvc.META_CATALOG, cat)
+            return {"clusters": len(cat["clusters"]), "datastores": len(cat["datastores"])}
+        return self._start("migrate_targets", "Read the VCF vCenter's clusters, datastores and portgroups",
+                           {"target": tgt.server}, run)
+
+    def _job_migrate_check(self, body: Dict[str, Any]) -> Job:
+        from .. import xvc
+        creds = self._xvc_creds_for(body)
+        ids = body.get("ids") or None
+
+        def run(job: Job) -> Dict[str, Any]:
+            with self._job_workspace(job) as ws:
+                recs = ws.store.query_migrations(states=[st.M_PENDING], ids=ids)
+                if not recs:
+                    job.log("no pending migration to check")
+                    return {"checked": 0, "ready": 0}
+                with self._xvc_migrator(ws, creds, job.log) as mig:
+                    holds = mig.check(recs, run_check=not body.get("no_vcenter_check"))
+            from .. import eligibility as elig
+            ready = sum(1 for h in holds.values() if not elig.mig_blocking(h))
+            job.log("{} of {} pending VM(s) ready to move".format(ready, len(holds)))
+            return {"checked": len(holds), "ready": ready, "status": None if ready == len(holds) else WARNING}
+        return self._start("migrate_check", "Precheck cross-vCenter moves", {"ids": ids}, run)
+
+    def _job_migrate_run(self, body: Dict[str, Any]) -> Job:
+        creds = self._xvc_creds_for(body)
+        dry = bool(body.get("dry_run"))
+        if not dry:
+            _require_confirm(body)
+        ids = body.get("ids") or None
+        limit = _int(body.get("limit"), default=0, minimum=0)
+
+        def run(job: Job) -> Dict[str, Any]:
+            lock = None if dry else self._lock_for("cross-vCenter move")
+            if lock:
+                lock.__enter__()
+            try:
+                with self._job_workspace(job) as ws:
+                    recs = ws.store.query_migrations(states=[st.M_PENDING], ids=ids)
+                    with self._xvc_migrator(ws, creds, job.log) as mig:
+                        # Stop: submit nothing new, follow the moves already running to the end
+                        job.on_stop(lambda: setattr(mig, "stopping", True))
+                        summary = mig.run(recs, limit=limit, dry_run=dry)
+            finally:
+                if lock:
+                    lock.__exit__(None, None, None)
+            job.log("submitted {submitted}, landed {landed}, verified {verified}, failed checks after landing "
+                    "{post_failed}, did not move {failed}, held back {held}, unconfirmed {unknown}".format(**summary))
+            bad = summary["failed"] or summary["post_failed"] or summary["unknown"]
+            return dict(summary, status=WARNING if bad or summary["held"] else None)
+        return self._start("migrate_run", "Dry run: cross-vCenter moves" if dry else "Move VMs between vCenters",
+                           {"ids": ids, "dry_run": dry, "limit": limit}, run)
+
+    def _job_migrate_reconcile(self, body: Dict[str, Any]) -> Job:
+        creds = self._xvc_creds_for(body)
+        _require_confirm(body)
+
+        def run(job: Job) -> Dict[str, Any]:
+            with self._lock_for("cross-vCenter reconcile"):
+                with self._job_workspace(job) as ws:
+                    with self._xvc_migrator(ws, creds, job.log) as mig:
+                        mig.reconcile()
+                        return dict(mig.summary)
+        return self._start("migrate_reconcile", "Settle cross-vCenter moves", {}, run)
+
+    def _job_migrate_verify(self, body: Dict[str, Any]) -> Job:
+        creds = self._xvc_creds_for(body)
+        ids = body.get("ids") or None
+
+        def run(job: Job) -> Dict[str, Any]:
+            with self._job_workspace(job) as ws:
+                recs = ws.store.query_migrations(states=[st.M_LANDED, st.M_POST_FAILED], ids=ids)
+                with self._xvc_migrator(ws, creds, job.log) as mig:
+                    for r in recs:
+                        mig.post_check(r)
+                    return dict(mig.summary, checked=len(recs))
+        return self._start("migrate_verify", "Verify VMs landed on the VCF vCenter", {"ids": ids}, run)
 
     # ================================================================ jobs
     def run_job(self, q, body, kind: str) -> Dict[str, Any]:
@@ -1905,7 +2208,15 @@ ROUTES: List[Tuple[str, "re.Pattern[str]", str]] = [
         ("GET", r"/api/jobs/(?P<job_id>[\w.-]+)", "job"),
         ("POST", r"/api/jobs/(?P<job_id>[\w.-]+)/stop", "job_stop"),
         ("POST", r"/api/run/(?P<kind>discover|catalog|preflight|execute|refresh|watch|commit|rollback|"
-                 r"release_rollback|abandon|cleanup|verify)", "run_job"),
+                 r"release_rollback|abandon|cleanup|verify|migrate_connect|migrate_inventory|migrate_targets|"
+                 r"migrate_check|migrate_run|migrate_reconcile|migrate_verify)", "run_job"),
+        ("GET", r"/api/migrate", "migrate_overview"),
+        ("POST", r"/api/migrate/thumbprint", "migrate_thumbprint"),
+        ("PUT", r"/api/migrate/pgmap", "migrate_pgmap_put"),
+        ("POST", r"/api/migrate/plan", "migrate_plan_add"),
+        ("POST", r"/api/migrate/place", "migrate_place"),
+        ("POST", r"/api/migrate/skip", "migrate_skip"),
+        ("POST", r"/api/migrate/retry", "migrate_retry"),
         ("GET", r"/api/reset", "reset_preview"),
         ("POST", r"/api/reset", "reset_run"),
         ("GET", r"/api/me", "me"),
@@ -1942,7 +2253,8 @@ ROUTES: List[Tuple[str, "re.Pattern[str]", str]] = [
 ]
 
 # Errors that are the user's to fix, reported as 400 rather than 500.
-USER_ERRORS = (SelectionError, ValueError, VCenterError, sch.ScheduleError)
+from ..xvc import XvcError as _XvcError  # noqa: E402
+USER_ERRORS = (SelectionError, ValueError, VCenterError, sch.ScheduleError, _XvcError, st.MigrationLocked)
 # Who may call what: GETs need a viewer, other calls an operator, these an admin.
 ADMIN_HANDLERS = {"settings_put", "notify_test", "users_list", "users_add", "users_toggle", "users_password",
                   "reset_preview", "reset_run", "vcenter_auth_save", "vcenter_auth_forget"}

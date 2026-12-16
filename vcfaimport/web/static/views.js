@@ -2172,3 +2172,333 @@ function tlRow(v, e) {
     ${when}<span class="tl-ic">${icon('terminal')}</span>
     <div class="grow"><div class="tl-t"><b>${e.title}</b></div>${e.detail ? html`<div class="tl-msg bad-text">${e.detail}</div>` : ''}</div><span class="tiny faint">log</span></div>`;
 }
+
+// ================================================================== MIGRATE (cross-vCenter vMotion)
+// Moves VMs from a legacy vSphere 8.0U1+ vCenter onto the VCF vCenter before the five stages pick
+// them up. Same engine as the CLI's `migrate` (xvc.py); every move, check and read runs as a job.
+const MIG_TONE = { mig_pending: '', mig_migrating: 'info', mig_landed: 'warn', mig_verified: 'ok',
+  mig_post_failed: 'bad', mig_failed: 'bad', mig_skipped: '' };
+const MIG_LABEL = { mig_pending: 'planned', mig_migrating: 'moving', mig_landed: 'landed, unverified',
+  mig_verified: 'landed & verified', mig_post_failed: 'landed, checks failed', mig_failed: 'did not move', mig_skipped: 'skipped' };
+const migTag = (s) => html`<span class="tag ${MIG_TONE[s] || ''}" data-tip="mig_state">${MIG_LABEL[s] || s}</span>`;
+const migBusy = () => !!(S.pulse && S.pulse.job);
+
+VIEWS.migrate = view({
+  title: 'vMotion from vCenter', sub: 'Before import · move VMs from a legacy vSphere 8 vCenter onto the VCF vCenter', live: true,
+  init(v) {
+    const vc = S.info.vcenter || {};
+    v.form = v.form || { source_server: '', source_user: '', source_password: '', target_server: vc.server || '',
+      target_user: vc.user || '', target_password: '', locator_user: '', locator_password: '', insecure: false, thumbprint: '' };
+    v.invSel = v.invSel || new Set();
+    v.recSel = v.recSel || new Set();
+    v.place = v.place || { cluster: '', pool: '', host: '', vm_folder: '', datastore: '', policy: '' };
+    v.invFilter = v.invFilter || '';
+  },
+  async load(v) {
+    v.d = await GET('/api/migrate');
+    const c = v.d.creds;
+    if (!v.form.source_server) v.form.source_server = c.source_server || '';
+    if (!v.form.source_user) v.form.source_user = c.source_user || '';
+    if (v.d.pin && v.d.pin.server && !v.editConnect) v.form.target_server = v.d.pin.server;
+    if (!v.pgDirty) v.pg = migPgRows(v.d);
+    const ids = new Set(v.d.records.map((r) => r.id));
+    v.recSel = new Set([...v.recSel].filter((i) => ids.has(i)));
+  },
+  paint(v) {
+    const d = v.d, src = d.source || {}, connected = !!(src.server && d.pin && d.pin.server);
+    const inv = d.source_inventory.vms, cat = d.catalog || {}, recs = d.records;
+    const planned = new Set(recs.map((r) => r.src_moref));
+    const counts = d.counts || {};
+    const landed = (counts.mig_landed || 0) + (counts.mig_verified || 0) + (counts.mig_post_failed || 0);
+    const placedAll = recs.length && recs.every((r) => r.placement && r.placement.cluster);
+    return html`<div class="flow narrow">
+      ${flowSec(1, migConnectCard(v, connected), connected && !v.editConnect ? 'done' : 'now')}
+      ${flowSec(2, migInventoryCard(v, inv, planned), !connected ? 'todo' : recs.length ? 'done' : 'now')}
+      ${flowSec(3, migNetworkCard(v, cat), !connected ? 'todo' : v.pgDirty || v.pg.some((r) => r.source_portgroup && !r.target_portgroup) ? 'warn' : (d.pg_map.rows.length ? 'done' : ''))}
+      ${flowSec(4, migPlanCard(v, recs, cat), !recs.length ? 'todo' : placedAll ? 'done' : 'now')}
+      ${flowSec(5, migMoveCard(v, recs), !recs.length ? 'todo' : landed === recs.length ? 'done' : '')}
+      ${landed ? flowNext('discover', plural(landed, 'VM') + ' on the VCF vCenter',
+        'Discover reads them under their new IDs; then select, map and stage them like any other VM.',
+        html`<button class="btn primary" data-act="go" data-to="discover">Next: Discover ${icon('arrow')}</button>`) : ''}
+    </div>`;
+  },
+  onPulse(v, p) {
+    if (p.migrations && v.lastMig !== JSON.stringify(p.migrations)) { v.lastMig = JSON.stringify(p.migrations); v.refresh(); }
+  },
+  onJobDone(v) { v.refresh(); },
+  act: {
+    mfield(t, e, v) { v.form[t.dataset.k] = t.type === 'checkbox' ? t.checked : t.value; if (t.type === 'checkbox') v.render(); },
+    editConnect(t, e, v) { v.editConnect = !v.editConnect; v.render(); },
+    async readThumb(t, e, v) {
+      const f = v.form;
+      if (!f.target_server) { toast('Enter the VCF vCenter first', '', 'warn'); return; }
+      v.thumb = await POST('/api/migrate/thumbprint', { server: f.target_server });
+      if (v.thumb.sha1) f.thumbprint = '';
+      v.render();
+    },
+    acceptThumb(t, e, v) { v.form.thumbprint = v.thumb.sha1; v.render(); },
+    async connect(t, e, v) {
+      const f = v.form;
+      if (!f.source_server || !f.source_user || !f.target_server || !f.target_user) { toast('Both vCenters and users are required', '', 'warn'); return; }
+      if (!f.thumbprint) { toast('Compare and accept the VCF vCenter thumbprint first', '', 'warn'); return; }
+      const body = Object.assign({}, f, { accept_thumbprint: f.thumbprint });
+      const job = await startJob('migrate_connect', body);
+      if (job) { f.source_password = ''; f.target_password = ''; f.locator_password = ''; v.editConnect = false; v.render(); }
+    },
+    async readInventory(t, e, v) { await startJob('migrate_inventory', migCredBody(v)); },
+    async readTargets(t, e, v) { await startJob('migrate_targets', migCredBody(v)); },
+    invFilter(t, e, v) { v.invFilter = t.value; v.render(); },
+    invSel(t, e, v) { const m = t.dataset.moref; if (t.checked) v.invSel.add(m); else v.invSel.delete(m); v.render(); },
+    invAll(t, e, v) { migInvRows(v).forEach((x) => { if (t.checked) v.invSel.add(x.moref); else v.invSel.delete(x.moref); }); v.render(); },
+    async addToPlan(t, e, v) {
+      if (!v.invSel.size) return;
+      const r = await POST('/api/migrate/plan', { morefs: [...v.invSel] });
+      toast('Added ' + plural(r.added, 'VM') + ' to the plan', r.matched > r.added ? (r.matched - r.added) + ' were already planned' : '', 'ok');
+      v.invSel.clear();
+      await v.refresh();
+    },
+    pgEdit(t, e, v) { v.pg[+t.dataset.i][t.dataset.k] = t.value; v.pgDirty = true; v.render(); },
+    pgAdd(t, e, v) { v.pg.push({ source_portgroup: '', target_portgroup: '', target_switch: '' }); v.pgDirty = true; v.render(); },
+    pgDel(t, e, v) { v.pg.splice(+t.dataset.i, 1); v.pgDirty = true; v.render(); },
+    async pgSave(t, e, v) {
+      const rows = v.pg.filter((r) => r.source_portgroup && r.target_portgroup);
+      const r = await PUT('/api/migrate/pgmap', { rows });
+      toast('Portgroup map saved', plural(r.saved, 'row') + ' · ' + r.path, 'ok');
+      v.pgDirty = false;
+      await v.refresh();
+    },
+    recSel(t, e, v) { const i = +t.dataset.id; if (t.checked) v.recSel.add(i); else v.recSel.delete(i); v.render(); },
+    recAll(t, e, v) { v.d.records.forEach((r) => { if (t.checked) v.recSel.add(r.id); else v.recSel.delete(r.id); }); v.render(); },
+    pfield(t, e, v) {
+      v.place[t.dataset.k] = t.value;
+      if (t.dataset.k === 'cluster') { v.place.pool = ''; v.place.host = ''; v.place.datastore = ''; }
+      if (t.dataset.k === 'host') v.place.datastore = '';
+      v.render();
+    },
+    async applyPlace(t, e, v) {
+      const ids = [...v.recSel];
+      if (!ids.length) { toast('Tick the VMs to place first', '', 'warn'); return; }
+      const p = v.place;
+      const r = await POST('/api/migrate/place', { ids, cluster: p.cluster, pool: p.pool, host: p.host, vm_folder: p.vm_folder, datastore: p.datastore, policy: p.policy });
+      toast('Placed ' + plural(r.placed, 'VM'), r.refused.length ? r.refused.slice(0, 3).join('; ') : r.placement.cluster + ' / ' + r.placement.folder + ' / ' + r.placement.datastore, r.refused.length ? 'warn' : 'ok');
+      await v.refresh();
+    },
+    async check(t, e, v) { await startJob('migrate_check', Object.assign(migCredBody(v), { ids: migIds(v, 'mig_pending') })); },
+    async dryRun(t, e, v) { await startJob('migrate_run', Object.assign(migCredBody(v), { ids: migIds(v, 'mig_pending'), dry_run: true })); },
+    async move(t, e, v) {
+      const ids = migIds(v, 'mig_pending');
+      const n0 = ids ? ids.length : v.d.records.filter((r) => r.state === 'mig_pending').length;
+      if (!n0) { toast('Nothing planned to move', 'Only planned (pending) VMs move; retry failed ones first.', 'warn'); return; }
+      const ok = await modal({ title: 'Move ' + plural(n0, 'VM') + ' to the VCF vCenter?', ic: 'execute', confirm: 'Move them', danger: true, wide: true,
+        body: html`<p>Each VM is checked again, then live-migrated off <b>${v.d.source.server}</b> onto <b>${v.d.pin.server}</b>: compute, storage and every network adapter change.
+          At most <b>${v.d.settings.xvc_parallel}</b> at a time. A VM that is held back by a check does not move.</p>
+          <p class="small muted">A move that fails leaves the VM on the legacy vCenter. Stop stops new moves and follows the running ones to the end; a move is never cancelled automatically.</p>` });
+      if (!ok) return;
+      await startJob('migrate_run', Object.assign(migCredBody(v), { ids, confirm: true }));
+    },
+    async reconcile(t, e, v) {
+      const ok = await modal({ title: 'Settle unconfirmed moves?', ic: 'refresh', confirm: 'Reconcile',
+        body: html`<p>For each VM shown as moving, the tool looks it up on both vCenters and records where it actually is. Nothing is moved or cancelled.</p>` });
+      if (ok) await startJob('migrate_reconcile', Object.assign(migCredBody(v), { confirm: true }));
+    },
+    async verify(t, e, v) { await startJob('migrate_verify', Object.assign(migCredBody(v), { ids: migIds(v, 'mig_landed', 'mig_post_failed') })); },
+    async retry(t, e, v) {
+      const ids = [...v.recSel];
+      if (!ids.length) { toast('Tick the VMs to retry', '', 'warn'); return; }
+      const r = await POST('/api/migrate/retry', { ids });
+      toast('Back in the plan: ' + plural(r.changed, 'VM'), r.notes.slice(0, 3).join('; '), r.notes.length ? 'warn' : 'ok');
+      await v.refresh();
+    },
+    async skip(t, e, v) {
+      const ids = [...v.recSel];
+      if (!ids.length) { toast('Tick the VMs to skip', '', 'warn'); return; }
+      const r = await POST('/api/migrate/skip', { ids });
+      toast('Skipped ' + plural(r.changed, 'VM'), r.notes.slice(0, 3).join('; '), r.notes.length ? 'warn' : 'ok');
+      await v.refresh();
+    },
+  },
+});
+
+// Ticked records in the given states, or null = "every record in those states" (the server picks).
+function migIds(v, ...states) {
+  const sel = v.d.records.filter((r) => v.recSel.has(r.id) && states.includes(r.state)).map((r) => r.id);
+  return v.recSel.size ? sel : null;
+}
+// Passwords typed on the connect card that a job may still need (the server keeps them in memory after a connect).
+function migCredBody(v) {
+  const f = v.form;
+  const b = { insecure: f.insecure };
+  if (f.source_password) Object.assign(b, { source_server: f.source_server, source_user: f.source_user, source_password: f.source_password });
+  if (f.target_password) Object.assign(b, { target_server: f.target_server, target_user: f.target_user, target_password: f.target_password });
+  return b;
+}
+function migConnectCard(v, connected) {
+  const f = v.form, d = v.d, src = d.source || {}, pin = d.pin || {}, c = d.creds;
+  if (connected && !v.editConnect) {
+    return html`<div class="card"><div class="card-h"><h3>Connected ${tip('xvc_connect')}</h3><span class="sub">since ${src.connected_at}</span></div>
+      <div class="card-b stack">
+        <div class="kpis">${kpi('Legacy vCenter', src.server, 'vSphere ' + (src.version || '?') + ' · API ' + (src.api_version || '?'))}${kpi('VCF vCenter', pin.server, 'pinned ' + (pin.pinned_at || ''))}</div>
+        <div class="small muted">Certificate thumbprint pinned: <code>${pin.thumbprint}</code> ${tip('xvc_thumbprint')}</div>
+        ${c.source_in_memory || c.source_env ? '' : html`<div class="note warn">The legacy vCenter's password is not in memory (the console was restarted). Enter it below with <i>Change</i>, or start the console with VCFA_XVC_SOURCE_PASSWORD set.</div>`}
+      </div>
+      <div class="card-f"><button class="btn" data-act="editConnect">${icon('edit')} Change</button>
+        <button class="btn" data-act="readTargets" ${attr(migBusy(), 'disabled')}>${icon('refresh')} Re-read the VCF side</button>
+        <span class="small muted">${d.catalog && d.catalog.read_at ? 'VCF side read ' + d.catalog.read_at : ''}</span></div></div>`;
+  }
+  const t = v.thumb;
+  return html`<div class="card"><div class="card-h"><h3>Connect both vCenters ${tip('xvc_connect')}</h3><span class="sub">read-only until you move a VM</span></div>
+    <div class="card-b stack">
+      <div class="section-title">Legacy vCenter (vSphere 8.0 Update 1 or later) -- VMs move away from here</div>
+      <div class="form-grid">
+        <label class="field"><span>Server</span><input class="input" data-input="mfield" data-k="source_server" value="${f.source_server}" placeholder="old-vc.example.local" autocomplete="off"></label>
+        <label class="field"><span>User</span><input class="input" data-input="mfield" data-k="source_user" value="${f.source_user}" placeholder="administrator@vsphere.local" autocomplete="off"></label>
+        <label class="field"><span>Password</span><input class="input" type="password" data-input="mfield" data-k="source_password" value="${f.source_password}" placeholder="${c.source_env ? 'from VCFA_XVC_SOURCE_PASSWORD' : ''}" autocomplete="off"></label>
+      </div>
+      <div class="section-title">VCF vCenter -- the one Discover reads; VMs land here</div>
+      <div class="form-grid">
+        <label class="field"><span>Server</span><input class="input" data-input="mfield" data-k="target_server" value="${f.target_server}" placeholder="vcf-vc.example.local" autocomplete="off"></label>
+        <label class="field"><span>User</span><input class="input" data-input="mfield" data-k="target_user" value="${f.target_user}" autocomplete="off"></label>
+        <label class="field"><span>Password</span><input class="input" type="password" data-input="mfield" data-k="target_password" value="${f.target_password}" placeholder="${c.target_env ? 'from VCFA_VC_PASSWORD' : ''}" autocomplete="off"></label>
+      </div>
+      <details class="opts" ${attr(f.locator_user || f.insecure, 'open')}><summary>Options</summary><div class="stack mt-s" style="gap:10px">
+        <div class="form-grid">
+          <label class="field"><span>Hand-over account ${tip('xvc_locator')}</span><input class="input" data-input="mfield" data-k="locator_user" value="${f.locator_user}" placeholder="default: the VCF user above" autocomplete="off"></label>
+          <label class="field"><span>Its password</span><input class="input" type="password" data-input="mfield" data-k="locator_password" value="${f.locator_password}" autocomplete="off"></label>
+        </div>
+        <label class="check"><input type="checkbox" data-change="mfield" data-k="insecure" ${attr(f.insecure, 'checked')}> Skip TLS verification ${tip('insecure')}</label>
+      </div></details>
+      <div class="section-title">VCF vCenter certificate ${tip('xvc_thumbprint')}</div>
+      <div class="row wrap" style="gap:8px"><button class="btn" data-act="readThumb">${icon('key')} Read its thumbprint</button>
+        ${t && t.sha1 ? html`<span class="small">SHA-1 <code>${t.sha1}</code></span><button class="btn sm" data-act="acceptThumb">It matches -- accept</button>` : ''}
+        ${t && t.plain_http ? html`<span class="small muted">No certificate (plain HTTP): type the thumbprint to pin.</span>` : ''}</div>
+      <label class="field"><span>Thumbprint to pin</span><input class="input mono" data-input="mfield" data-k="thumbprint" value="${f.thumbprint}" placeholder="AA:BB:..." autocomplete="off">
+        <small>Compare it with the one vCenter shows (vSphere Client → Administration → Certificates) before accepting. Every move checks it again.</small></label>
+      <div class="small muted">Passwords are kept in this console's memory for the next steps and never written to disk.</div>
+    </div>
+    <div class="card-f"><button class="btn primary" data-act="connect" ${attr(migBusy(), 'disabled')}>${icon('key')} Connect</button>
+      ${connected ? html`<button class="btn ghost" data-act="editConnect">Cancel</button>` : ''}</div></div>`;
+}
+function migInvRows(v) {
+  const q = (v.invFilter || '').toLowerCase();
+  return v.d.source_inventory.vms.filter((x) => !q || x.name.toLowerCase().includes(q) || (x.folder || '').toLowerCase().includes(q));
+}
+function migInventoryCard(v, inv, planned) {
+  const rows = migInvRows(v);
+  const s = v.d.source_inventory;
+  const allOn = rows.length && rows.every((x) => v.invSel.has(x.moref));
+  return html`<div class="card"><div class="card-h"><h3>Pick the legacy VMs to move</h3><span class="sub">${s.read_at ? plural(inv.length, 'VM') + ' · read ' + s.read_at : 'not read yet'}</span></div>
+    <div class="card-b stack">
+      ${inv.length ? html`<input class="input" placeholder="Filter by name or folder" data-input="invFilter" value="${v.invFilter}">
+      <div class="table-wrap" style="max-height:340px"><table class="t"><thead><tr><th class="chk"><input type="checkbox" data-act="invAll" ${attr(allOn, 'checked')}></th>
+        <th>VM</th><th>Folder</th><th>Power</th><th>Networks</th><th class="right">Disks</th><th></th></tr></thead><tbody>
+        ${rows.map((x) => html`<tr><td class="chk"><input type="checkbox" data-act="invSel" data-moref="${x.moref}" ${attr(v.invSel.has(x.moref), 'checked')}></td>
+          <td><b>${x.name}</b> <span class="tiny faint">${x.moref}</span></td><td class="small">${x.folder || '(root)'}</td>
+          <td class="small">${x.power_state === 'POWERED_ON' ? 'on' : 'off'}</td><td class="small">${x.networks.join(', ')}</td>
+          <td class="right small">${x.disks_gb} GB</td><td>${planned.has(x.moref) ? html`<span class="tag info">planned</span>` : ''}</td></tr>`)}
+      </tbody></table></div>` : html`<span class="small muted">Read the legacy vCenter's VMs to choose from them. Nothing changes there.</span>`}
+    </div>
+    <div class="card-f"><button class="btn" data-act="readInventory" ${attr(migBusy() || !v.d.source.server, 'disabled')}>${icon('discover')} ${inv.length ? 'Read again' : 'Read the legacy VMs'}</button>
+      <button class="btn primary" data-act="addToPlan" ${attr(!v.invSel.size, 'disabled')}>${icon('plus')} Add ${plural(v.invSel.size, 'VM')} to the plan</button></div></div>`;
+}
+function migPgRows(d) {
+  const rows = (d.pg_map.rows || []).map((r) => ({ source_portgroup: r.source_portgroup || '', target_portgroup: r.target_portgroup || '', target_switch: r.target_switch || '' }));
+  const have = new Set(rows.map((r) => r.source_portgroup));
+  const used = uniq(d.source_inventory.vms.flatMap((x) => x.networks));
+  used.filter((pg) => !have.has(pg)).forEach((pg) => rows.push({ source_portgroup: pg, target_portgroup: '', target_switch: '' }));
+  return rows;
+}
+function migNetworkCard(v, cat) {
+  const pgs = Object.values(cat.portgroups || {}).map((p) => p.name).sort();
+  const missing = v.pg.filter((r) => r.source_portgroup && !r.target_portgroup).length;
+  return html`<div class="card"><div class="card-h"><h3>Map the networks ${tip('xvc_pgmap')}</h3><span class="sub">every adapter moves to a VCF distributed portgroup</span></div>
+    <div class="card-b stack">
+      ${v.d.pg_map.error ? html`<div class="note bad">${v.d.pg_map.error}</div>` : ''}
+      ${v.pg.length ? html`<div class="table-wrap"><table class="t"><thead><tr><th>Legacy portgroup</th><th>VCF portgroup</th><th></th></tr></thead><tbody>
+        ${v.pg.map((r, i) => html`<tr><td><input class="input" data-input="pgEdit" data-i="${i}" data-k="source_portgroup" value="${r.source_portgroup}" placeholder="name or glob"></td>
+          <td><select class="input" data-change="pgEdit" data-i="${i}" data-k="target_portgroup"><option value="">-- choose --</option>
+            ${uniq(pgs.concat(r.target_portgroup ? [r.target_portgroup] : [])).map((p) => html`<option ${attr(p === r.target_portgroup, 'selected')}>${p}</option>`)}</select></td>
+          <td class="right"><button class="btn ghost icon sm" data-act="pgDel" data-i="${i}" title="Remove">${icon('trash')}</button></td></tr>`)}
+      </tbody></table></div>` : html`<span class="small muted">The legacy VMs' portgroups appear here once they are read.</span>`}
+      ${missing ? html`<div class="note warn">${plural(missing, 'portgroup')} not mapped yet: VMs on them are held back.</div>` : ''}
+      <div class="small muted">The VCF portgroup should also have a subnet in Map &amp; Stage's portgroup map, or staging will not know where the adapter lands.</div>
+    </div>
+    <div class="card-f"><button class="btn" data-act="pgAdd">${icon('plus')} Add a row</button>
+      <button class="btn ${v.pgDirty ? 'primary' : ''}" data-act="pgSave" ${attr(!v.pgDirty, 'disabled')}>Save the map</button>
+      <span class="small muted">${v.d.pg_map.path}</span></div></div>`;
+}
+function migPlace(r) {
+  const p = r.placement || {};
+  return p.cluster ? html`<span class="small">${p.cluster} / ${p.pool}${p.host ? ' / ' + p.host : ''} · ${p.folder || '(root)'} · ${p.datastore} (${p.policy})</span>`
+    : html`<span class="small muted">not placed</span>`;
+}
+function migPlanCard(v, recs, cat) {
+  const p = v.place;
+  const clusters = Object.entries(cat.clusters || {}).sort((a, b) => a[1].name.localeCompare(b[1].name));
+  const cl = (cat.clusters || {})[p.cluster];
+  const hosts = cl ? cl.hosts.map((h) => [h, cat.hosts[h]]) : [];
+  const pools = cl ? cl.pools.map((i) => [i, cat.pools[i]]) : [];
+  const onHosts = p.host ? [p.host] : (cl ? cl.hosts : []);
+  const dss = Object.entries(cat.datastores || {}).filter(([, d]) => !cl || onHosts.every((h) => d.hosts.includes(h)))
+    .sort((a, b) => a[1].name.localeCompare(b[1].name));
+  const folders = Object.entries(cat.folders || {}).filter(([, f]) => f.path).sort((a, b) => a[1].path.localeCompare(b[1].path));
+  const pols = Object.entries(cat.policies || {}).sort((a, b) => a[1].localeCompare(b[1]));
+  const sel = (k, opts, ph) => html`<select class="input" data-change="pfield" data-k="${k}"><option value="">${ph}</option>
+    ${opts.map(([id, lbl]) => html`<option value="${id}" ${attr(p[k] === id, 'selected')}>${lbl}</option>`)}</select>`;
+  const allOn = recs.length && recs.every((r) => v.recSel.has(r.id));
+  return html`<div class="card"><div class="card-h"><h3>Choose where they land ${tip('xvc_place')}</h3><span class="sub">${plural(recs.length, 'VM')} in the plan</span></div>
+    <div class="card-b stack">
+      ${recs.length ? html`<div class="table-wrap" style="max-height:380px"><table class="t"><thead><tr><th class="chk"><input type="checkbox" data-act="recAll" ${attr(allOn, 'checked')}></th>
+        <th>VM</th><th>State</th><th>Lands on</th><th>Checks</th></tr></thead><tbody>
+        ${recs.map((r) => html`<tr><td class="chk"><input type="checkbox" data-act="recSel" data-id="${r.id}" ${attr(v.recSel.has(r.id), 'checked')}></td>
+          <td><b>${r.vm_name}</b><div class="tiny faint">${r.src_folder || '(root)'} · ${r.src_moref}${r.target_moref ? ' → ' + r.target_moref : ''}</div></td>
+          <td>${migTag(r.state)}${r.state === 'mig_migrating' ? html`<div class="progress mt-s"><span style="width:${r.progress || 0}%"></span></div>` : ''}</td>
+          <td>${migPlace(r)}</td>
+          <td class="small">${migChecks(r)}</td></tr>`)}
+      </tbody></table></div>` : html`<span class="small muted">Add legacy VMs to the plan first.</span>`}
+      ${recs.length ? html`<div class="section-title">Destination for the ticked VMs ${v.recSel.size ? html`<span class="tiny faint">(${n(v.recSel.size)})</span>` : ''}</div>
+      ${Object.keys(cat.clusters || {}).length ? html`<div class="form-grid">
+        <label class="field"><span>Cluster</span>${sel('cluster', clusters.map(([id, c]) => [id, c.name + (c.drs ? '' : ' (DRS off)')]), '-- cluster --')}</label>
+        <label class="field"><span>Resource pool</span>${sel('pool', pools.map(([id, x]) => [id, x.name]), 'Resources (default)')}</label>
+        <label class="field"><span>Host ${cl && !cl.drs ? '(required: DRS is off)' : '(optional)'}</span>${sel('host', hosts.map(([id, h]) => [id, h.name + ' · ' + String(h.connection_state || '').toLowerCase()]), cl && !cl.drs ? '-- host --' : 'let DRS place it')}</label>
+        <label class="field"><span>VM folder</span>${sel('vm_folder', folders.map(([id, f]) => [id, f.path]), '-- folder --')}</label>
+        <label class="field"><span>Datastore</span>${sel('datastore', dss.map(([id, d]) => [id, d.name + ' · ' + d.free_gb + ' GB free']), cl ? '-- datastore on those hosts --' : '-- pick a cluster first --')}</label>
+        <label class="field"><span>Storage policy ${tip('xvc_policy')}</span>${sel('policy', pols, '-- policy --')}</label>
+      </div>` : html`<div class="note warn">The VCF side has not been read: connect, or <i>Re-read the VCF side</i>.</div>`}` : ''}
+    </div>
+    ${recs.length ? html`<div class="card-f"><button class="btn primary" data-act="applyPlace" ${attr(!v.recSel.size || !p.cluster || !p.vm_folder || !p.datastore || !p.policy, 'disabled')}>Place ${plural(v.recSel.size, 'VM')}</button>
+      <button class="btn ghost" data-act="skip" ${attr(!v.recSel.size, 'disabled')}>${icon('skip')} Skip</button>
+      <button class="btn ghost" data-act="retry" ${attr(!v.recSel.size, 'disabled')}>${icon('refresh')} Retry</button></div>` : ''}</div>`;
+}
+function migChecks(r) {
+  const pc = (r.post_check && r.post_check.checks) || [];
+  if (pc.length && r.state !== 'mig_pending') {
+    const bad = pc.filter((c) => c.ok === false), open = pc.filter((c) => c.ok === null);
+    return bad.length ? html`<span class="tag bad">after: ${bad.map((c) => c.check).join(', ')}</span>`
+      : open.length ? html`<span class="tag warn" title="${open.map((c) => c.detail).join('; ')}">after: ${open.map((c) => c.check).join(', ')} pending</span>`
+      : html`<span class="tag ok">after: all passed</span>`;
+  }
+  if (r.state === 'mig_failed' || r.state === 'mig_migrating') return html`<span class="small muted">${r.message}</span>`;
+  if (!r.holds.length) return r.state === 'mig_pending' ? html`<span class="faint">not checked</span>` : '';
+  return html`<ul class="plain">${r.holds.map((h) => html`<li><span class="tag ${h.level === 'block' ? 'bad' : 'warn'}">${h.level === 'block' ? 'held' : 'note'}</span>
+    ${h.title}${h.detail ? html` <span class="muted">(${h.detail})</span>` : ''}</li>`)}</ul>`;
+}
+function migMoveCard(v, recs) {
+  const c = v.d.counts || {};
+  const pending = c.mig_pending || 0, moving = c.mig_migrating || 0;
+  const ready = recs.filter((r) => r.state === 'mig_pending' && r.holds.length && !r.blocked).length;
+  const scope = v.recSel.size ? 'the ticked VMs' : 'every planned VM';
+  return html`<div class="card"><div class="card-h"><h3>Check and move ${tip('xvc_move')}</h3>
+      <span class="sub">${v.d.checked_at ? 'last checked ' + v.d.checked_at : 'not checked yet'}</span></div>
+    <div class="card-b stack">
+      <div class="kpis">${kpi('Planned', pending, ready ? n(ready) + ' passed the last check' : '')}${kpi('Moving', moving, '')}
+        ${kpi('Landed', (c.mig_landed || 0) + (c.mig_verified || 0), (c.mig_verified || 0) + ' verified')}${kpi('Need attention', (c.mig_failed || 0) + (c.mig_post_failed || 0), '')}</div>
+      <div class="small muted">Precheck reads each VM on the legacy vCenter, checks its destination (namespace storage policy, datastore space and hosts, portgroups) and asks vCenter's own relocate check. It moves nothing. Acts on ${scope}.</div>
+      ${moving ? html`<div class="note info">${plural(moving, 'VM')} moving. If the console was closed mid-move, <i>Reconcile</i> looks each one up on both vCenters.</div>` : ''}
+    </div>
+    <div class="card-f"><button class="btn" data-act="check" ${attr(migBusy() || !pending, 'disabled')}>${icon('shield')} Precheck</button>
+      <button class="btn ghost" data-act="dryRun" ${attr(migBusy() || !pending, 'disabled')}>Dry run</button>
+      <button class="btn primary" data-act="move" ${attr(migBusy() || !pending, 'disabled')}>${icon('execute')} Move</button>
+      <span class="spacer"></span>
+      <button class="btn ghost" data-act="verify" ${attr(migBusy() || !((c.mig_landed || 0) + (c.mig_post_failed || 0)), 'disabled')}>Verify landed</button>
+      <button class="btn ghost" data-act="reconcile" ${attr(migBusy() || !moving, 'disabled')}>Reconcile</button></div></div>`;
+}

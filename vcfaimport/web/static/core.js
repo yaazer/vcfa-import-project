@@ -874,6 +874,8 @@ const NAV = [
   { id: 'stage', label: 'Map & Stage', icon: 'stage', step: 3 },
   { id: 'waves', label: 'Waves', icon: 'waves', step: 4 },
   { id: 'execute', label: 'Execute', icon: 'execute', step: 5 },
+  { group: 'xvc', label: 'Before import' },
+  { id: 'migrate', label: 'vMotion from vCenter', icon: 'right' },
   { group: 'monitor', label: 'Monitor' },
   { id: 'overview', label: 'Overview', icon: 'overview' },
   { id: 'queue', label: 'Import queue', icon: 'queue' },
@@ -891,6 +893,7 @@ function navBadgeData(id, p) {
   if (!p) return null;
   switch (id) {
     case 'queue': return p.total ? [n(p.total), ''] : null;
+    case 'migrate': { const m = p.migrations || {}; return m.moving ? [n(m.moving), 'busy'] : m.failed ? [n(m.failed), 'bad'] : m.total ? [n(m.total), ''] : null; }
     case 'execute': return p.in_flight ? [n(p.in_flight), 'busy'] : (p.awaiting_commit ? [n(p.awaiting_commit), 'warn'] : null);
     case 'batches': return p.live_batches ? [n(p.live_batches), 'busy'] : null;
     case 'triage': return p.failed ? [n(p.failed), 'bad'] : null;

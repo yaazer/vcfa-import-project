@@ -172,7 +172,7 @@ const counts = async () => (await GET('/api/overview')).counts;
 
 const SCENARIOS = {
   async pages() {
-    for (const id of ['overview', 'discover', 'select', 'stage', 'waves', 'execute', 'queue', 'batches', 'triage', 'schedule', 'settings', 'help']) {
+    for (const id of ['overview', 'discover', 'select', 'stage', 'waves', 'execute', 'migrate', 'queue', 'batches', 'triage', 'schedule', 'settings', 'help']) {
       const ok = await open(id);
       check('renders ' + id, ok);
       check('no error box on ' + id, !brokeView(), brokeView());
@@ -249,6 +249,58 @@ const SCENARIOS = {
     check('stage preview escapes names', noInjection());
   },
 
+  // Cross-vCenter vMotion, driven through the page from an empty workspace to verified moves: connect (pinning
+  // the thumbprint), read the legacy VMs, plan them, map a portgroup, place, precheck, move.
+  async migrate() {
+    await open('migrate');
+    const sel = (k) => document.querySelector('select[data-k="' + k + '"]');
+    const pick = (k, label) => { const el = sel(k); const o = [...el.options].find((x) => x.textContent.startsWith(label));
+      if (!o) { H.notes.push('no option ' + label + ' in ' + k); return false; } el.value = o.value; el.dispatchEvent(new Event('change', { bubbles: true })); return true; };
+    check('the connect form renders', document.querySelector('[data-act="connect"]'));
+    check('the source comes from the environment', document.querySelector('[data-k="source_server"]').value === HP.get('src'));
+    let known = await jobIds();
+    type('[data-k="thumbprint"]', HP.get('thumb'));
+    click('[data-act="connect"]');
+    check('connect job succeeds', ((await waitJob('migrate_connect', known)) || {}).status === 'succeeded');
+    check('the page says connected', await waitFor(() => S.view.d && S.view.d.source.server && document.querySelector('[data-act="readTargets"]'), 15000));
+    known = await jobIds();
+    click('[data-act="readInventory"]');
+    check('the legacy VMs are read', ((await waitJob('migrate_inventory', known)) || {}).status === 'succeeded');
+    check('the legacy VMs are listed', await waitFor(() => document.querySelectorAll('[data-act="invSel"]').length === 6, 15000));
+    check('no markup injected', noInjection());
+    click('[data-act="invAll"]');
+    await waitFor(() => !document.querySelector('[data-act="addToPlan"]').disabled, 3000);
+    click('[data-act="addToPlan"]');
+    check('six VMs in the plan', await waitFor(() => document.querySelectorAll('[data-act="recSel"]').length === 6, 15000));
+    // both legacy portgroups are offered as rows; map each to a VCF portgroup and save
+    for (const [i, target] of [[0, 'VLAN197-Prod'], [1, 'VLAN200-DB']]) {
+      const el = document.querySelectorAll('select[data-change="pgEdit"]')[i];
+      if (el) { el.value = target; el.dispatchEvent(new Event('change', { bubbles: true })); await sleep(30); }
+    }
+    click('[data-act="pgSave"]');
+    check('the portgroup map is saved', await waitFor(async () => (await GET('/api/migrate')).pg_map.rows.length === 2, 10000));
+    click('[data-act="recAll"]');
+    await sleep(50);
+    pick('cluster', 'PROD-CL01'); await sleep(30);
+    pick('vm_folder', 'Production/Web'); await sleep(30);
+    pick('datastore', 'vsanDatastore'); await sleep(30);
+    pick('policy', 'Gold'); await sleep(30);
+    check('a DRS cluster offers no datastore its hosts do not mount', ![...sel('datastore').options].some((o) => o.textContent.startsWith('DMZ-DS')));
+    click('[data-act="applyPlace"]');
+    check('all six are placed', await waitFor(async () => (await GET('/api/migrate')).records.every((r) => r.placement && r.placement.cluster === 'PROD-CL01'), 10000));
+    known = await jobIds();
+    click('[data-act="check"]');
+    check('precheck job finishes', !!(await waitJob('migrate_check', known)));
+    check('nothing is held', (await GET('/api/migrate')).records.every((r) => !r.blocked));
+    known = await jobIds();
+    click('[data-act="move"]');
+    check('a move asks first', await waitFor(() => document.querySelector('#modal-root [data-m="yes"]'), 5000));
+    click('#modal-root [data-m="yes"]');
+    check('the move job finishes', !!(await waitJob('migrate_run', known)));
+    check('every VM landed and verified', await waitFor(async () => (await GET('/api/migrate')).records.every((r) => r.state === 'mig_verified'), 20000));
+    check('the page leads on to Discover', await waitFor(() => document.querySelector('.flow-next [data-to="discover"]'), 10000));
+    check('migrate view never broke', !brokeView());
+  },
   async discoverProfile() {
     await open('discover');
     // Each render rebuilds this section's markup, so every element is re-queried
@@ -1590,7 +1642,7 @@ POLICY_OK = {"storage_compliance": {"overall": "COMPLIANT"},
              "storage_policies": {"vm_home": "pol-gold-0001", "disks": {}}, "disk_ids": []}
 
 
-def build(tmp, vms, seed=True, hostile=True, scenario="import-flaky", commit_action=None, accept=True):
+def build(tmp, vms, seed=True, hostile=True, scenario="import-flaky", commit_action=None, accept=True, legacy=0):
     import demo
     # Two real VMs on a storage policy their namespace does not offer: held back from precheck with a reason
     # (the fake reads the same wrong policy on every discover, so another scenario's discover keeps them held).
@@ -1599,9 +1651,18 @@ def build(tmp, vms, seed=True, hostile=True, scenario="import-flaky", commit_act
     os.environ["FAKE_VC_NONCOMPLIANT_VMS"] = "app-004"
     # A snapshot, a serial port, a floppy and a huge disk: advisory readiness findings, none of which may hold a VM.
     os.environ["FAKE_VC_ODD_VMS"] = "app-008:snapshot,web-009:serial,db-010:floppy,svc-015:big"
-    vc_server, vc_port = fake_vcenter.serve(count=vms)
+    world = None
+    if legacy:
+        import fake_vim
+        world = fake_vim.World()
+    vc_server, vc_port = fake_vcenter.serve(count=vms, world=world)
     env = demo.setup(tmp, vc_port, scenario, batch_size=8 if vms < 1000 else 25)
     os.environ.update(env)
+    if legacy:
+        # a legacy vSphere 8 vCenter linked to the VCF fake; the migrate page reads its address and password from here
+        _lsrv, lport = fake_vcenter.serve(count=legacy, profile="legacy", world=world)
+        os.environ.update(VCFA_XVC_SOURCE="http://127.0.0.1:{}".format(lport), VCFA_XVC_SOURCE_USER=fake_vcenter.LEGACY_USER,
+                          VCFA_XVC_SOURCE_PASSWORD=fake_vcenter.LEGACY_PASSWORD, FAKE_VC_XVC_FAIL="", FAKE_VC_XVC_ODD="")
     cfg_path = tmp / "cfg.toml"
     cwd = os.getcwd()
     os.chdir(str(tmp))
@@ -1708,7 +1769,8 @@ def run_chrome(chrome, url, profile, size, budget):
 
 
 SCENARIOS = ["pages", "hostile", "discoverProfile", "select", "storage", "stage", "waves", "drawers", "execute",
-             "resilience", "token", "signin", "theme", "palette", "stream", "govern", "help", "flow", "reset", "terms"]
+             "resilience", "token", "signin", "theme", "palette", "stream", "govern", "help", "flow", "reset", "terms",
+             "migrate"]
 
 
 def main():
@@ -1743,7 +1805,7 @@ def main():
         if s in SCENARIOS:
             # govern turns on the two-person rule and reset wipes its campaign: each gets its
             # own workspace, so no other scenario sees it
-            plan.append((s, s if s in ("govern", "reset", "terms") else "main", s, "", (1440, 900)))
+            plan.append((s, s if s in ("govern", "reset", "terms", "migrate") else "main", s, "", (1440, 900)))
     if not args.only or "narrow" in (args.only or []):
         plan.append(("pages @ 390px", "main", "pages", "&narrow=1", (390, 844)))
     if not args.only or "terms" in (args.only or []):
@@ -1780,6 +1842,8 @@ def main():
                     app, vc = build(ws, 10, seed=False, hostile=False, accept=False)
                 elif kind == "reset":
                     app, vc = build(ws, args.vms, hostile=False, scenario="wait", commit_action="Wait")
+                elif kind == "migrate":
+                    app, vc = build(ws, 20, seed=False, hostile=False, legacy=6)
                 elif kind == "scale":
                     app, vc = build(ws, 1800, hostile=False, scenario="happy")
                 else:
@@ -1790,6 +1854,8 @@ def main():
             profile = base_tmp / "profiles" / re.sub(r"\W+", "-", label)
             if profile.exists():
                 shutil.rmtree(profile, ignore_errors=True)
+            if kind == "migrate":
+                extra += "&src={}&thumb={}".format(os.environ.get("VCFA_XVC_SOURCE", ""), fake_vcenter.THUMBPRINT["vcf"])
             query = "?s={}&t={}{}{}".format(scenario, TOKEN, extra, "&bad=1" if scenario == "token" else "")
             url = base + "/static/h_index.html" + query + "#/overview"
             t0 = time.time()

@@ -8,6 +8,7 @@ then serves the console. Nothing real is contacted.
     python tools/web_demo.py                         # 120 VMs, some import failures
     python tools/web_demo.py --scenario happy --vms 300
     python tools/web_demo.py --keep ./webdemo        # keep the workspace between runs
+    python tools/web_demo.py --xvc 12                # + a legacy vSphere 8 vCenter to move VMs from
 
 The link is always http://127.0.0.1:8765/#t=demo (or the next free port, if an
 earlier demo is still running), so a bookmark keeps working across restarts.
@@ -105,6 +106,9 @@ def main() -> int:
                     help="access token (default '%(default)s', so the link survives restarts; "
                          "the demo only ever talks to simulated infrastructure)")
     ap.add_argument("--no-open", action="store_true", help="do not open a browser")
+    ap.add_argument("--xvc", type=int, default=0, metavar="N",
+                    help="also start a legacy vSphere 8 vCenter with N VMs, linked to the VCF one, for the "
+                         "vMotion from vCenter page (pre-filled; you connect it)")
     args = ap.parse_args()
 
     try:
@@ -130,7 +134,13 @@ def main() -> int:
     workdir = (Path(args.keep).expanduser().resolve() if args.keep
                else Path(tempfile.mkdtemp(prefix="vcfa-webdemo-")))
     workdir.mkdir(parents=True, exist_ok=True)
-    vc_server, vc_port = fake_vcenter.serve(count=args.vms)
+    world = None
+    if args.xvc:
+        import fake_vim
+        world = fake_vim.World()
+    vc_server, vc_port = fake_vcenter.serve(count=args.vms, world=world)
+    legacy_server, legacy_port = (fake_vcenter.serve(count=args.xvc, profile="legacy", world=world)
+                                  if args.xvc else (None, None))
 
     fresh = not (workdir / "cfg.toml").exists()
     env = demo.setup(workdir, vc_port, args.scenario, args.batch_size) if fresh else dict(
@@ -150,9 +160,17 @@ def main() -> int:
     os.environ.update(env)   # the console and every fake kubectl it spawns see these
     os.chdir(str(workdir))
 
+    if args.xvc:
+        xvc_demo_setup(workdir, vc_port, legacy_port)
     print("simulated infrastructure")
     print("  workspace     : {}{}".format(workdir, "" if fresh else " (reused)"))
     print("  fake vCenter  : http://127.0.0.1:{} with {} VMs".format(vc_port, args.vms))
+    if args.xvc:
+        print("  legacy vCenter: http://127.0.0.1:{} with {} VMs (vSphere 8, registered as the migrate source)"
+              .format(legacy_port, args.xvc))
+        print("  VCF thumbprint: {}  (the fakes speak plain HTTP: paste this to pin)".format(
+            fake_vcenter.THUMBPRINT["vcf"]))
+        print("  migrate page  : sidebar > Before import > vMotion from vCenter")
     print("  fake operator : scenario '{}'".format(args.scenario))
     print("")
     cfg = Config.load("cfg.toml")
@@ -162,7 +180,18 @@ def main() -> int:
                      open_browser=not args.no_open)
     finally:
         vc_server.shutdown()
+        if legacy_server:
+            legacy_server.shutdown()
 
+
+def xvc_demo_setup(workdir: Path, vc_port: int, legacy_port: int) -> None:
+    """A legacy vSphere 8 vCenter to move VMs from. Nothing is connected or planned: the migrate page starts
+    at step 1 with the source's address, user and password filled in from the environment."""
+    os.environ.update(VCFA_XVC_SOURCE="http://127.0.0.1:{}".format(legacy_port),
+                      VCFA_XVC_SOURCE_USER=fake_vcenter.LEGACY_USER,
+                      VCFA_XVC_SOURCE_PASSWORD=fake_vcenter.LEGACY_PASSWORD,
+                      # one VM the prechecks must hold back, so a review sees a held VM too
+                      FAKE_VC_XVC_ODD=os.environ.get("FAKE_VC_XVC_ODD", "leg-db-004:rdm"))
 
 if __name__ == "__main__":
     sys.exit(main())
