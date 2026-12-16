@@ -907,6 +907,8 @@ def _facts(detail: Dict[str, Any]) -> Dict[str, Any]:
         "iso_connected": any((c.get("backing") or {}).get("type") == "ISO_FILE"
                              and c.get("state", "CONNECTED") == "CONNECTED" for c in cdroms),
         "nic_states": [n.get("state", "") for n in entries("nics")],
+        # links a VM moved here by cross-vCenter vMotion to its source record (xvc.py); "" when unread
+        "instance_uuid": str(((detail or {}).get("identity") or {}).get("instance_uuid") or ""),
     }
 
 

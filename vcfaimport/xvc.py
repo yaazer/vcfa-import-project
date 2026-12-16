@@ -1,0 +1,1151 @@
+"""Cross-vCenter vMotion: move VMs from a legacy vSphere 8 vCenter onto the VCF vCenter this
+workspace imports from, so the existing pipeline (discover -> select -> stage -> precheck ->
+import) can take them into VCF Automation namespaces.
+
+Separate SSO domains are assumed, so every move is an Advanced Cross vCenter vMotion: the
+relocate is sent to the *source* vCenter with a ServiceLocator naming the target (its URL,
+instance UUID, pinned certificate thumbprint and an account on it). Compute, storage and
+network always change: the VM lands in a chosen cluster / resource pool / folder, every disk
+on a chosen datastore with a chosen storage policy, every NIC on a mapped VCF portgroup.
+
+Ground rules (CLAUDE.md, "Cross-vCenter vMotion"):
+  - Fail closed. Anything unread or ambiguous is a hold record (eligibility.MIG_CAUSES), never
+    a guess. vCenter's own CheckRelocate runs right before every submit; if it cannot run, the
+    VM is held.
+  - Storage is checked before (the planned policy must be one the destination namespace offers:
+    the same `storage_policy_findings` the import gate uses) and after the move (actual
+    datastores, NICs, identity, policy and live compliance on the landed VM).
+  - Every state change goes through Store.set_mig_state. mig_migrating is written BEFORE the
+    relocate is submitted. A task error alone never decides an outcome: the VM is looked for on
+    both vCenters by instance UUID. Unknown stays mig_migrating. Nothing is submitted twice.
+  - The ServiceLocator password is resolved at run time and only ever travels in the relocate
+    body: never in state.db, the ledger, the log or an error message.
+
+Everything about the VI/JSON wire format and vMotion's behaviour is assumed until observed on a
+real vCenter -- see vijson.py and CLAUDE.md "Cross-vCenter facts to confirm".
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import os
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from . import eligibility
+from . import state as st
+from .discovery import SelectionError, _map_rows, write_map_rows
+from .folders import folder_matches
+from .vcenter import (VCenterClient, VCenterError, normalize_server, storage_compliance_ok,
+                      storage_compliance_reason, storage_policy_findings)
+from .vijson import (VimClient, VimFault, cert_thumbprints, moref, moref_value, norm_thumbprint,
+                     task_error)
+
+ENV_SOURCE_SERVER = "VCFA_XVC_SOURCE"
+ENV_SOURCE_USER = "VCFA_XVC_SOURCE_USER"
+ENV_SOURCE_PASSWORD = "VCFA_XVC_SOURCE_PASSWORD"
+ENV_LOCATOR_USER = "VCFA_XVC_LOCATOR_USER"
+ENV_LOCATOR_PASSWORD = "VCFA_XVC_LOCATOR_PASSWORD"
+
+META_SOURCE = "xvc_source"            # {server, user, instance_uuid, version, api_version, connected_at}
+META_PIN = "xvc_target_pin"           # {server, instance_uuid, thumbprint, sha256, url, pinned_at}
+META_CATALOG = "xvc_target_catalog"   # what `migrate targets` read from the VCF vCenter
+META_LOCATOR_USER = "xvc_locator_user"
+
+PG_MAP_COLUMNS = ["source_portgroup", "target_portgroup", "target_switch"]
+PG_MAP_NAME = "xvc-portgroup-map.csv"
+MIN_SOURCE_API = (8, 0, 1)            # VI/JSON exists from vSphere 8.0 Update 1
+CHECK_TESTS = ["sourceTests", "hostTests", "resourcePoolTests", "datastoreTests", "networkTests"]
+NIC_BACKING_DVPORT = "VirtualEthernetCardDistributedVirtualPortBackingInfo"
+NIC_TYPES = ("VirtualVmxnet3", "VirtualVmxnet2", "VirtualVmxnet", "VirtualE1000", "VirtualE1000e",
+             "VirtualPCNet32", "VirtualVmxnet3Vrdma", "VirtualSriovEthernetCard")
+
+
+class XvcError(Exception):
+    """Refused: wrong input, wrong vCenter, nothing to do. CLI exit 2, console 400."""
+
+
+@dataclass
+class Creds:
+    server: str
+    user: str
+    password: str
+
+
+# =============================================================================== credentials
+def _password(server: str, user: str, env: str, what: str, prompt: bool) -> str:
+    from . import secrets_store
+    password = os.environ.get(env) or secrets_store.load(server, user) or ""
+    if not password and prompt:
+        import getpass
+        import sys
+        if sys.stdin and sys.stdin.isatty():
+            password = getpass.getpass("Password for {}@{} ({}): ".format(user, server, what))
+    if not password:
+        raise XvcError("no password for {}@{} ({}): set {}, run `auth save --vcenter {} --user {}`, or run "
+                       "interactively".format(user, server, what, env, server, user))
+    return password
+
+
+def source_creds(store: st.Store, server: Optional[str] = None, user: Optional[str] = None,
+                 prompt: bool = True) -> Creds:
+    """The legacy vCenter's account. Only this workspace's own registered source is ever used --
+    never the machine-wide "last saved" account, never the target's VCFA_VC_* variables."""
+    reg = store.get_meta(META_SOURCE) or {}
+    server = server or os.environ.get(ENV_SOURCE_SERVER) or reg.get("server") or ""
+    user = user or os.environ.get(ENV_SOURCE_USER) or reg.get("user") or ""
+    if not server or not user:
+        raise XvcError("no source vCenter: pass --source and --source-user (or set {} / {})".format(
+            ENV_SOURCE_SERVER, ENV_SOURCE_USER))
+    if reg.get("server") and normalize_server(server) != normalize_server(reg["server"]):
+        raise XvcError("this workspace moves VMs from {}; {} is a different vCenter. Use another workspace "
+                       "for it (morefs are only unique within one vCenter)".format(reg["server"], server))
+    return Creds(server, user, _password(server, user, ENV_SOURCE_PASSWORD, "source vCenter", prompt))
+
+
+def target_creds(store: st.Store, server: Optional[str] = None, user: Optional[str] = None,
+                 prompt: bool = True) -> Creds:
+    """The VCF vCenter's account: the same one discovery uses, and only for this workspace's own
+    VCF vCenter (meta "vcenter") when it has one."""
+    from .vcenter import ENV_PASSWORD, ENV_SERVER, ENV_USER
+    from . import service
+    known = store.get_meta("vcenter")
+    pin = store.get_meta(META_PIN) or {}
+    hint = service.saved_credential_hint(store) if known else None
+    server = server or os.environ.get(ENV_SERVER) or known or pin.get("server") or (hint[0] if hint else "")
+    user = user or os.environ.get(ENV_USER) or store.get_meta("vcenter_user") or (hint[1] if hint else "")
+    if not server or not user:
+        raise XvcError("no VCF vCenter: pass --target and --target-user (or set {} / {}), or run `discover` first"
+                       .format(ENV_SERVER, ENV_USER))
+    for ref in (known, pin.get("server")):
+        if ref and normalize_server(server) != normalize_server(ref):
+            raise XvcError("this workspace's VCF vCenter is {}, not {}".format(ref, server))
+    return Creds(server, user, _password(server, user, ENV_PASSWORD, "VCF vCenter", prompt))
+
+
+def locator_creds(store: st.Store, target: Creds, user: Optional[str] = None, prompt: bool = True) -> Creds:
+    """The account the source vCenter uses to log in to the VCF vCenter (ServiceLocator). Defaults
+    to the VCF account itself; a dedicated one needs its own password."""
+    user = user or os.environ.get(ENV_LOCATOR_USER) or store.get_meta(META_LOCATOR_USER) or target.user
+    if user == target.user:
+        return Creds(target.server, user, target.password)
+    return Creds(target.server, user, _password(target.server, user, ENV_LOCATOR_PASSWORD,
+                                                "VCF account for the move", prompt))
+
+
+def _api_tuple(version: str) -> Tuple[int, ...]:
+    out = []
+    for part in str(version or "").split(".")[:3]:
+        try:
+            out.append(int(part))
+        except ValueError:
+            break
+    return tuple(out)
+
+
+# =============================================================================== connect
+def connect(store: st.Store, src: Creds, tgt: Creds, *, accept_thumbprint: Optional[str] = None,
+            locator_user: Optional[str] = None, insecure: bool = False, timeout: int = 60,
+            log: Callable[[str], None] = print) -> Dict[str, Any]:
+    """Register the legacy vCenter with this workspace and pin the VCF vCenter's certificate.
+
+    Refused when source and target are the same vCenter, when the source is too old for VI/JSON,
+    and -- until the operator has compared and accepted it -- when the target's thumbprint is
+    not given. Reads the target catalog afterwards (`targets`)."""
+    if normalize_server(src.server) == normalize_server(tgt.server):
+        raise XvcError("the source and the VCF vCenter are the same server ({})".format(src.server))
+    known = store.get_meta("vcenter")
+    if known and normalize_server(known) == normalize_server(src.server):
+        raise XvcError("{} is this workspace's VCF vCenter (discover reads it); it cannot also be the source"
+                       .format(src.server))
+    svim = VimClient(src.server, src.user, src.password, insecure=insecure, timeout=timeout, log=log)
+    tvim = VimClient(tgt.server, tgt.user, tgt.password, insecure=insecure, timeout=timeout, log=log)
+    try:
+        svim.connect()
+        api = svim.about.get("apiVersion") or svim.about.get("version") or ""
+        if _api_tuple(api) < MIN_SOURCE_API:
+            raise XvcError("{} reports API {}: cross-vCenter moves need vSphere 8.0 Update 1 or later (VI/JSON)"
+                           .format(src.server, api or "unknown"))
+        tvim.connect()
+        if not tvim.instance_uuid:
+            raise XvcError("{} did not report its instance UUID; cannot build a ServiceLocator".format(tgt.server))
+        if svim.instance_uuid and svim.instance_uuid == tvim.instance_uuid:
+            raise XvcError("{} and {} are the same vCenter (same instance UUID)".format(src.server, tgt.server))
+        thumbs = cert_thumbprints(tgt.server)
+        if thumbs:
+            if not accept_thumbprint:
+                raise XvcError("the VCF vCenter {} presents certificate thumbprint\n  SHA-1   {}\n  SHA-256 {}\n"
+                               "Compare it with the one vCenter shows, then run again with --accept-thumbprint {}"
+                               .format(tgt.server, thumbs["sha1"], thumbs["sha256"], thumbs["sha1"]))
+            if norm_thumbprint(accept_thumbprint) not in (norm_thumbprint(thumbs["sha1"]),
+                                                          norm_thumbprint(thumbs["sha256"])):
+                raise XvcError("--accept-thumbprint does not match the certificate {} presents now ({})"
+                               .format(tgt.server, thumbs["sha1"]))
+            thumbprint, sha256 = thumbs["sha1"], thumbs["sha256"]
+        else:
+            # plain HTTP (the fakes): no certificate to read, so the given value is the pin
+            if not accept_thumbprint:
+                raise XvcError("{} has no TLS certificate to read; pass --accept-thumbprint".format(tgt.server))
+            thumbprint, sha256 = accept_thumbprint.upper(), ""
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        store.set_meta(META_SOURCE, {"server": src.server, "user": src.user, "instance_uuid": svim.instance_uuid,
+                                     "version": svim.about.get("version"), "api_version": api,
+                                     "build": svim.about.get("build"), "connected_at": now})
+        store.set_meta(META_PIN, {"server": tgt.server, "instance_uuid": tvim.instance_uuid, "url": tvim.url,
+                                  "thumbprint": thumbprint, "sha256": sha256, "pinned_at": now})
+        store.set_meta(META_LOCATOR_USER, locator_user or tgt.user)
+        store.log_event("cross-vCenter source {} registered; VCF vCenter {} pinned ({})".format(
+            src.server, tgt.server, thumbprint))
+        rest = VCenterClient(tgt.server, tgt.user, tgt.password, insecure=insecure, timeout=timeout, log=log)
+        rest.connect()
+        try:
+            catalog = read_target_catalog(rest, tvim, log=log)
+        finally:
+            rest.close()
+        catalog["server"] = tgt.server
+        store.set_meta(META_CATALOG, catalog)
+    finally:
+        svim.close()
+        tvim.close()
+    return {"source": store.get_meta(META_SOURCE), "pin": store.get_meta(META_PIN), "catalog": catalog}
+
+
+# =============================================================================== target catalog
+def read_target_catalog(rest: VCenterClient, vim: VimClient, log: Callable[[str], None] = print) -> Dict[str, Any]:
+    """Clusters (DRS, hosts, resource pools), VM folders, datastores (space, which hosts mount
+    them), distributed portgroups (key, switch UUID, hosts) and storage policies. Any read that
+    fails raises: a partial catalog would let placement trust what it never saw."""
+    cat: Dict[str, Any] = {"clusters": {}, "hosts": {}, "pools": {}, "folders": {}, "datastores": {},
+                           "portgroups": {}, "policies": {}, "read_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    for c in rest.get("/vcenter/cluster") or []:
+        cid = c.get("cluster")
+        if not cid:
+            continue
+        hosts = rest.get("/vcenter/host", {"clusters": cid}) or []
+        pools = rest.get("/vcenter/resource-pool", {"clusters": cid}) or []
+        cat["clusters"][cid] = {"name": c.get("name", cid), "drs": bool(c.get("drs_enabled")),
+                                "hosts": [h["host"] for h in hosts if h.get("host")],
+                                "pools": [p["resource_pool"] for p in pools if p.get("resource_pool")]}
+        for h in hosts:
+            if h.get("host"):
+                cat["hosts"][h["host"]] = {"name": h.get("name", h["host"]), "cluster": cid,
+                                           "connection_state": h.get("connection_state", "")}
+        for p in pools:
+            if p.get("resource_pool"):
+                cat["pools"][p["resource_pool"]] = {"name": p.get("name", ""), "cluster": cid}
+    for node in rest.folder_tree():
+        cat["folders"][node.folder_id] = {"path": node.path, "datacenter": node.datacenter}
+    for d in rest.get("/vcenter/datastore") or []:
+        if d.get("datastore"):
+            cat["datastores"][d["datastore"]] = {"name": d.get("name", ""), "type": d.get("type", ""),
+                                                 "free_gb": round((d.get("free_space") or 0) / 1024 ** 3, 1),
+                                                 "capacity_gb": round((d.get("capacity") or 0) / 1024 ** 3, 1),
+                                                 "hosts": []}
+    for hid in cat["hosts"]:
+        for d in rest.get("/vcenter/datastore", {"hosts": hid}) or []:
+            if d.get("datastore") in cat["datastores"]:
+                cat["datastores"][d["datastore"]]["hosts"].append(hid)
+    switch_uuid: Dict[str, str] = {}
+    for n in rest.get("/vcenter/network", {"types": "DISTRIBUTED_PORTGROUP"}) or []:
+        pid = n.get("network")
+        if not pid or n.get("type") != "DISTRIBUTED_PORTGROUP":
+            continue
+        config = vim.get("DistributedVirtualPortgroup", pid, "config") or {}
+        dvs = moref_value(config.get("distributedVirtualSwitch"))
+        if dvs and dvs not in switch_uuid:
+            switch_uuid[dvs] = str(vim.get("VmwareDistributedVirtualSwitch", dvs, "uuid") or "")
+        cat["portgroups"][pid] = {"name": n.get("name", ""),
+                                  "key": str(vim.get("DistributedVirtualPortgroup", pid, "key") or config.get("key") or ""),
+                                  "switch": dvs or "", "switch_uuid": switch_uuid.get(dvs or "", ""),
+                                  "hosts": [moref_value(h) for h in vim.get("DistributedVirtualPortgroup", pid, "host") or []
+                                            if moref_value(h)]}
+    for p in rest.get("/vcenter/storage/policies") or []:
+        if p.get("policy"):
+            cat["policies"][p["policy"]] = p.get("name") or p["policy"]
+    log("read the VCF vCenter: {} cluster(s), {} host(s), {} folder(s), {} datastore(s), {} distributed "
+        "portgroup(s), {} storage polic(ies)".format(len(cat["clusters"]), len(cat["hosts"]), len(cat["folders"]),
+                                                    len(cat["datastores"]), len(cat["portgroups"]), len(cat["policies"])))
+    return cat
+
+
+def catalog_lines(cat: Dict[str, Any]) -> List[str]:
+    """`migrate targets`: what a VM can be placed on."""
+    if not cat:
+        return ["no VCF catalog read yet -- run `migrate connect` (or `migrate targets --refresh`)"]
+    lines = ["VCF vCenter {} (read {})".format(cat.get("server", "?"), cat.get("read_at", "?")), "", "clusters:"]
+    for cid, c in sorted(cat["clusters"].items(), key=lambda kv: kv[1]["name"]):
+        lines.append("  {}  DRS {}".format(c["name"], "on" if c["drs"] else "OFF (pick --host)"))
+        lines.append("    hosts: " + (", ".join("{} ({})".format(cat["hosts"][h]["name"],
+                                                                  cat["hosts"][h]["connection_state"].lower() or "?")
+                                                  for h in c["hosts"]) or "none"))
+        lines.append("    resource pools: " + (", ".join(cat["pools"][p]["name"] for p in c["pools"]) or "none"))
+    lines += ["", "VM folders:"]
+    lines += ["  " + (f["path"] or "(datacenter root)") for f in sorted(cat["folders"].values(), key=lambda f: f["path"])]
+    lines += ["", "datastores:"]
+    for d in sorted(cat["datastores"].values(), key=lambda d: d["name"]):
+        lines.append("  {:<24} {:<6} {:>8} GB free of {:>8}  on {}".format(
+            d["name"], d["type"], d["free_gb"], d["capacity_gb"],
+            ", ".join(cat["hosts"].get(h, {}).get("name", h) for h in d["hosts"]) or "no host"))
+    lines += ["", "distributed portgroups:"]
+    lines += ["  " + p["name"] for p in sorted(cat["portgroups"].values(), key=lambda p: p["name"])]
+    lines += ["", "storage policies:"]
+    lines += ["  " + n for n in sorted(cat["policies"].values())]
+    return lines
+
+
+# =============================================================================== placement
+def _by_name(items: Dict[str, Dict[str, Any]], value: str, what: str, key: str = "name") -> str:
+    """The id of the one item whose id or name is `value`; SelectionError when none or several."""
+    if value in items:
+        return value
+    hits = [i for i, it in items.items() if str(it.get(key, "")).lower() == value.lower()]
+    if not hits:
+        raise SelectionError("no {} named '{}' on the VCF vCenter (see `migrate targets`)".format(what, value))
+    if len(hits) > 1:
+        raise SelectionError("{} '{}' is ambiguous ({}); give its id instead".format(what, value, ", ".join(hits)))
+    return hits[0]
+
+
+def resolve_placement(cat: Dict[str, Any], *, cluster: str, vm_folder: str, datastore: str, policy: str,
+                      pool: Optional[str] = None, host: Optional[str] = None) -> Dict[str, Any]:
+    """Names (or ids) -> a placement, every object resolved against the cached catalog."""
+    if not cat:
+        raise SelectionError("no VCF catalog yet -- run `migrate connect` first")
+    for label, val in (("--cluster", cluster), ("--vm-folder", vm_folder), ("--datastore", datastore),
+                       ("--policy", policy)):
+        if val is None or not str(val).strip():
+            raise SelectionError("{} is required".format(label))
+    cid = _by_name(cat["clusters"], cluster, "cluster")
+    pools = {p: cat["pools"][p] for p in cat["clusters"][cid]["pools"] if p in cat["pools"]}
+    pid = _by_name(pools, pool or "Resources", "resource pool in cluster {}".format(cat["clusters"][cid]["name"]))
+    folder_norm = str(vm_folder).strip().strip("/")
+    fid = _by_name(cat["folders"], folder_norm, "VM folder", key="path")
+    hid = ""
+    if host:
+        hosts = {h: cat["hosts"][h] for h in cat["clusters"][cid]["hosts"] if h in cat["hosts"]}
+        hid = _by_name(hosts, host, "host in cluster {}".format(cat["clusters"][cid]["name"]))
+    did = _by_name(cat["datastores"], datastore, "datastore")
+    pol = _by_name({k: {"name": v} for k, v in cat["policies"].items()}, policy, "storage policy")
+    return {"cluster": cat["clusters"][cid]["name"], "cluster_id": cid, "pool": pools[pid]["name"], "pool_id": pid,
+            "folder": cat["folders"][fid]["path"], "folder_id": fid,
+            "host": cat["hosts"][hid]["name"] if hid else "", "host_id": hid,
+            "datastore": cat["datastores"][did]["name"], "datastore_id": did,
+            "policy": cat["policies"][pol], "policy_id": pol}
+
+
+# =============================================================================== portgroup map
+def default_pg_map_path(cfg: Any) -> str:
+    base = Path(cfg.source_path).parent if getattr(cfg, "source_path", None) else Path(cfg.workdir).expanduser()
+    return str(base / PG_MAP_NAME)
+
+
+def read_pg_map_rows(path: str) -> List[Dict[str, str]]:
+    p = Path(path).expanduser()
+    if not p.is_file():
+        return []
+    # _read_map_csv insists on a 'namespace' column (import maps); this map has none, so read it plainly
+    import csv
+    try:
+        with p.open("r", encoding="utf-8-sig", newline="") as fh:
+            reader = csv.DictReader(fh)
+            fields = {(k or "").strip().lower(): k for k in (reader.fieldnames or [])}
+            if "source_portgroup" not in fields or "target_portgroup" not in fields:
+                raise SelectionError("{}: needs 'source_portgroup' and 'target_portgroup' columns".format(p))
+            return [{name: str(raw.get(orig) or "").strip() for name, orig in fields.items()} for raw in reader]
+    except (UnicodeDecodeError, csv.Error) as exc:
+        raise SelectionError("portgroup map ({}) is not a readable CSV: {}".format(p, exc))
+
+
+def pg_map_from_rows(rows: Any, where: str = "portgroup map") -> Dict[str, Dict[str, str]]:
+    out: Dict[str, Dict[str, str]] = {}
+    for row in _map_rows(rows, where):
+        src = str(row.get("source_portgroup") or "").strip()
+        tgt = str(row.get("target_portgroup") or "").strip()
+        if not src:
+            continue
+        if not tgt:
+            raise SelectionError("{}: source portgroup '{}' has no target_portgroup".format(where, src))
+        out[src] = {"target": tgt, "switch": str(row.get("target_switch") or "").strip()}
+    return out
+
+
+def write_pg_map(path: str, rows: Sequence[Dict[str, Any]]) -> int:
+    pg_map_from_rows(rows)       # validate before writing
+    return write_map_rows(path, PG_MAP_COLUMNS, rows)
+
+
+def match_pg(name: str, mapping: Dict[str, Dict[str, str]]) -> Optional[Dict[str, str]]:
+    if name in mapping:
+        return mapping[name]
+    low = (name or "").lower()
+    for pattern, entry in mapping.items():
+        if fnmatch.fnmatch(low, pattern.lower()):
+            return entry
+    return None
+
+
+# =============================================================================== plan (source selection)
+META_SRC_INV = "xvc_source_inventory"   # the legacy VMs as last read: what the console's picker lists
+META_LAST_CHECK = "xvc_last_check"      # {mig id: [hold records]} from the last check or run
+
+
+def read_source_inventory(store: st.Store, src_rest: VCenterClient, src_server: str,
+                          log: Callable[[str], None] = print) -> List[Dict[str, Any]]:
+    """Read the legacy VMs (REST, the same `discover` as the VCF side minus namespaces, tags and
+    compliance) and keep a snapshot the picker lists. Nothing is planned yet."""
+    from .vcenter import discover
+    vms = discover(src_rest, with_tools=True, with_placement=True, with_tags=False, with_namespaces=False,
+                   with_subnets=False, with_storage_compliance=False, log=log)
+    rows = [{"moref": v.moref, "name": v.name, "folder": v.folder or "", "cluster": v.cluster or "",
+             "power_state": v.power_state, "cpu": v.cpu_count, "memory_mb": v.memory_mb,
+             "tools": v.tools_status or "", "networks": sorted({n.network_name for n in v.nics if n.network_name}),
+             "disks_gb": round(sum(float(d.get("capacity_gb") or 0) for d in (v.facts.get("disks") or {}).values()), 1),
+             "instance_uuid": v.facts.get("instance_uuid", "")} for v in vms]
+    store.set_meta(META_SRC_INV, {"server": src_server, "read_at": time.strftime("%Y-%m-%d %H:%M:%S"), "vms": rows})
+    log("read {} VM(s) from the legacy vCenter {}".format(len(rows), src_server))
+    return rows
+
+
+def add_to_plan(store: st.Store, *, folders: Sequence[str] = (), names: Sequence[str] = (),
+                morefs: Sequence[str] = (), log: Callable[[str], None] = print) -> Dict[str, Any]:
+    """Create a mig_pending record for each cached legacy VM matching --folder / --name / --moref."""
+    if not (folders or names or morefs):
+        raise XvcError("say which VMs: a folder, a name or a moref")
+    inv = store.get_meta(META_SRC_INV) or {}
+    src = store.get_meta(META_SOURCE) or {}
+    if not src:
+        raise XvcError("no source registered -- connect to the legacy vCenter first")
+    if not inv.get("vms"):
+        raise XvcError("the legacy inventory has not been read yet")
+    if normalize_server(inv.get("server", "")) != normalize_server(src.get("server", "")):
+        raise XvcError("the cached legacy inventory came from {}, not the registered source {}; read it again"
+                       .format(inv.get("server"), src.get("server")))
+    chosen = [v for v in inv["vms"] if (morefs and v["moref"] in morefs)
+              or (names and any(fnmatch.fnmatch(v["name"].lower(), n.lower()) for n in names))
+              or (folders and folder_matches(v["folder"], list(folders)))]
+    added = 0
+    for v in chosen:
+        _rec, created = store.upsert_migration(src["server"], v["moref"], v["name"], v.get("instance_uuid", ""),
+                                               v["folder"])
+        added += int(created)
+    log("{} legacy VM(s) matched; {} new migration record(s)".format(len(chosen), added))
+    return {"matched": len(chosen), "added": added, "names": [v["name"] for v in chosen]}
+
+
+def plan(store: st.Store, src_rest: VCenterClient, src_server: str, *, folders: Sequence[str] = (),
+         names: Sequence[str] = (), morefs: Sequence[str] = (), log: Callable[[str], None] = print) -> Dict[str, Any]:
+    """`migrate plan`: read the legacy inventory, then plan the matching VMs."""
+    if not (folders or names or morefs):
+        raise XvcError("say which VMs: --folder, --name or --moref")
+    read_source_inventory(store, src_rest, src_server, log=log)
+    return add_to_plan(store, folders=folders, names=names, morefs=morefs, log=log)
+
+
+def save_holds(store: st.Store, holds: Dict[int, List[Dict[str, Any]]]) -> None:
+    """Keep the latest hold records per migration (merged into the earlier ones) for the console."""
+    snap = store.get_meta(META_LAST_CHECK) or {}
+    recs = dict(snap.get("records") or {})
+    for mig_id, hs in holds.items():
+        recs[str(mig_id)] = hs
+    store.set_meta(META_LAST_CHECK, {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "records": recs})
+
+
+def select_records(store: st.Store, *, ids: Sequence[int] = (), names: Sequence[str] = (),
+                   folders: Sequence[str] = (), states: Optional[Sequence[str]] = None) -> List[Dict[str, Any]]:
+    recs = store.query_migrations(states=states)
+    if not (ids or names or folders):
+        return recs
+    out = []
+    for r in recs:
+        if (ids and r["id"] in ids) or (names and any(fnmatch.fnmatch(r["vm_name"].lower(), n.lower()) for n in names)) \
+                or (folders and folder_matches(r["src_folder"] or "", list(folders))):
+            out.append(r)
+    return out
+
+
+def place(store: st.Store, records: Sequence[Dict[str, Any]], placement: Dict[str, Any]) -> Tuple[int, List[str]]:
+    """Give each record this placement. Records that already left the source are refused and named."""
+    done, refused, changed = 0, [], []
+    for r in records:
+        try:
+            store.set_mig_placement(r["id"], placement)
+            done += 1
+            changed.append(str(r["id"]))
+        except st.MigrationLocked as exc:
+            refused.append(str(exc))
+    if changed:
+        # the last check judged the old destination: forget it rather than show a stale verdict
+        snap = store.get_meta(META_LAST_CHECK) or {}
+        recs = {k: v for k, v in (snap.get("records") or {}).items() if k not in changed}
+        store.set_meta(META_LAST_CHECK, dict(snap, records=recs))
+    return done, refused
+
+
+# =============================================================================== the mover
+def _hold(rec: Dict[str, Any], code: str, detail: str = "") -> Dict[str, Any]:
+    h = eligibility.hold({"moref": rec["src_moref"], "vm_name": rec["vm_name"]}, code, detail)
+    h["mig_id"] = rec["id"]
+    h["level"] = eligibility.cause(code).get("level", "block")
+    return h
+
+
+class Migrator:
+    """One session against both vCenters: prechecks, runs, follows and verifies moves."""
+
+    def __init__(self, store: st.Store, cfg: Any, *, src: Creds, tgt: Creds, locator: Optional[Creds],
+                 insecure: bool = False, timeout: int = 60, folder_map: Optional[Dict[str, Any]] = None,
+                 network_map: Optional[Dict[str, Any]] = None, pg_map: Optional[Dict[str, Dict[str, str]]] = None,
+                 log: Callable[[str], None] = print, sleep: Callable[[float], None] = time.sleep) -> None:
+        self.store, self.cfg, self.log, self.sleep = store, cfg, log, sleep
+        self.src_server = (store.get_meta(META_SOURCE) or {}).get("server") or src.server
+        self.pin = store.get_meta(META_PIN) or {}
+        self.cat = store.get_meta(META_CATALOG) or {}
+        if not self.pin or not self.cat:
+            raise XvcError("no source registered -- run `migrate connect` first")
+        self.locator = locator
+        self.folder_map = folder_map or {}
+        self.network_map = network_map
+        self.pg_map = pg_map or {}
+        self.svim = VimClient(src.server, src.user, src.password, insecure=insecure, timeout=timeout, log=log)
+        self.tvim = VimClient(tgt.server, tgt.user, tgt.password, insecure=insecure, timeout=timeout, log=log)
+        self.srest = VCenterClient(src.server, src.user, src.password, insecure=insecure, timeout=timeout, log=log)
+        self.trest = VCenterClient(tgt.server, tgt.user, tgt.password, insecure=insecure, timeout=timeout, log=log)
+        self.target_server = tgt.server
+        self.stopping = False
+        self._session_holds: List[Tuple[str, str]] = []
+        self._src_nets: Dict[str, str] = {}
+        self._policy_names: Dict[str, str] = dict(self.cat.get("policies") or {})
+        self._ns_offered: Dict[str, Optional[List[str]]] = {}
+        self._in_flight: List[Dict[str, Any]] = []
+        self.holds: Dict[int, List[Dict[str, Any]]] = {}
+        self._queue: List[Dict[str, Any]] = []
+        self.summary: Dict[str, Any] = {"submitted": 0, "landed": 0, "verified": 0, "post_failed": 0,
+                                        "failed": 0, "held": 0, "unknown": 0}
+
+    # ----------------------------------------------------------------- session
+    def __enter__(self) -> "Migrator":
+        self.open()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def open(self) -> None:
+        for client in (self.svim, self.tvim, self.srest, self.trest):
+            client.connect()
+        if self.tvim.instance_uuid != self.pin.get("instance_uuid"):
+            raise XvcError("{} is not the VCF vCenter pinned at connect (instance UUID {} != {})".format(
+                self.target_server, self.tvim.instance_uuid, self.pin.get("instance_uuid")))
+        thumbs = cert_thumbprints(self.target_server)
+        if thumbs and norm_thumbprint(thumbs["sha1"]) != norm_thumbprint(self.pin.get("thumbprint")):
+            self._session_holds.append(("mig_thumbprint_changed", "now {}, pinned {}".format(
+                thumbs["sha1"], self.pin.get("thumbprint"))))
+        if self.locator is None:
+            self._session_holds.append(("mig_locator_creds_missing", ""))
+        self._src_nets = {n["id"]: n["name"] for n in self.srest.network_list()}
+
+    def close(self) -> None:
+        for client in (self.svim, self.tvim, self.srest, self.trest):
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001 - closing is best effort
+                pass
+
+    # ----------------------------------------------------------------- facts
+    def _vm_facts(self, rec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        moid = rec["src_moref"]
+        cfg = self.svim.get("VirtualMachine", moid, "config")
+        if not isinstance(cfg, dict):
+            return None
+        runtime = self.svim.get("VirtualMachine", moid, "runtime") or {}
+        recent = self.svim.get("VirtualMachine", moid, "recentTask") or []
+        busy = []
+        for t in recent:
+            tid = moref_value(t)
+            info = self.svim.task_info(tid) if tid else None
+            if info is None or str(info.get("state")) in ("queued", "running"):
+                busy.append(tid or "?")
+        return {"config": cfg, "runtime": runtime, "snapshot": self.svim.get("VirtualMachine", moid, "snapshot"),
+                "busy_tasks": busy, "tools": self.srest.vm_tools(moid)}
+
+    def _offered(self, namespace: str) -> Optional[List[str]]:
+        if namespace not in self._ns_offered:
+            live = self.trest.namespace_storage_policies(namespace)
+            if live is None:
+                snap = (self.store.get_meta("vc_storage_policies") or {}).get("namespaces") or {}
+                live = snap.get(namespace)
+            self._ns_offered[namespace] = live
+        return self._ns_offered[namespace]
+
+    def namespace_for(self, folder_path: str) -> str:
+        from .discovery import match_folder_map
+        hit = match_folder_map(folder_path or "", self.folder_map) if self.folder_map else None
+        return hit.namespace if hit else ""
+
+    # ----------------------------------------------------------------- prechecks + spec
+    def prepare(self, rec: Dict[str, Any], run_check: bool = True) -> Tuple[Optional[Dict[str, Any]],
+                                                                           Dict[str, Any], List[Dict[str, Any]]]:
+        """(spec or None, plan summary, holds). The spec carries the ServiceLocator password: it is
+        only ever handed to RelocateVM_Task / CheckRelocate_Task, never stored or logged."""
+        holds = [_hold(rec, code, detail) for code, detail in self._session_holds]
+        summary: Dict[str, Any] = {}
+        p = rec.get("placement") or {}
+        try:
+            facts = self._vm_facts(rec)
+        except VCenterError as exc:
+            return None, summary, holds + [_hold(rec, "mig_facts_unread", str(exc)[:200])]
+        if facts is None:
+            return None, summary, holds + [_hold(rec, "mig_facts_unread", "the source vCenter has no VM {}".format(
+                rec["src_moref"]))]
+        cfg = facts["config"]
+        devices = ((cfg.get("hardware") or {}).get("device")) or []
+        holds += self._device_holds(rec, cfg, devices, facts)
+        if not p:
+            return None, summary, holds + [_hold(rec, "mig_no_placement")]
+        cat = self.cat
+        missing = [what for what, key, table in (("cluster", "cluster_id", "clusters"), ("pool", "pool_id", "pools"),
+                                                  ("folder", "folder_id", "folders"),
+                                                  ("datastore", "datastore_id", "datastores"))
+                   if p.get(key) not in cat.get(table, {})]
+        if p.get("host_id") and p["host_id"] not in cat.get("hosts", {}):
+            missing.append("host")
+        if p.get("policy_id") not in cat.get("policies", {}):
+            missing.append("storage policy")
+        if missing:
+            return None, summary, holds + [_hold(rec, "mig_target_object_missing", ", ".join(missing))]
+        cluster = cat["clusters"][p["cluster_id"]]
+        chosen = [p["host_id"]] if p.get("host_id") else list(cluster["hosts"])
+        if not p.get("host_id") and not cluster["drs"]:
+            holds.append(_hold(rec, "mig_no_host_drs_off", cluster["name"]))
+        if not any(str(cat["hosts"].get(h, {}).get("connection_state", "")).upper() == "CONNECTED" for h in chosen):
+            holds.append(_hold(rec, "mig_host_unavailable", ", ".join(cat["hosts"].get(h, {}).get("name", h)
+                                                                       for h in chosen) or "no host"))
+        # ---- storage before the move
+        ds = cat["datastores"][p["datastore_id"]]
+        unmounted = [cat["hosts"].get(h, {}).get("name", h) for h in chosen if h not in ds["hosts"]]
+        if unmounted:
+            holds.append(_hold(rec, "mig_ds_not_mounted", "{} not on {}".format(ds["name"], ", ".join(unmounted))))
+        disks = [d for d in devices if d.get("_typeName") == "VirtualDisk"]
+        need_gb = sum(float(d.get("capacityInBytes") or 0) for d in disks) / 1024 ** 3
+        headroom = 1 + max(0, int(getattr(self.cfg, "xvc_ds_headroom_pct", 10))) / 100.0
+        if need_gb * headroom > float(ds.get("free_gb") or 0):
+            holds.append(_hold(rec, "mig_ds_space", "needs {:.1f} GB (+{}%), {} has {} GB free".format(
+                need_gb, int(round((headroom - 1) * 100)), ds["name"], ds.get("free_gb"))))
+        compat = self._compatible(p["policy_id"], p["datastore_id"])
+        if compat is not True:
+            holds.append(_hold(rec, "mig_ds_policy_incompatible", "{} with {}: {}".format(
+                p["policy"], ds["name"], "not compatible" if compat is False else "the VCF vCenter could not say")))
+        namespace = self.namespace_for(p["folder"])
+        disk_ids = [str(d.get("key")) for d in disks]
+        if not namespace:
+            holds.append(_hold(rec, "mig_no_namespace", "folder {}".format(p["folder"] or "(root)")))
+        else:
+            offered = self._offered(namespace)
+            if offered is None:
+                holds.append(_hold(rec, "mig_ns_policy_unread", namespace))
+            else:
+                planned = {"vm_home": p["policy_id"], "disks": {k: p["policy_id"] for k in disk_ids}}
+                findings = [f for f in storage_policy_findings(planned, disk_ids, namespace, offered,
+                                                               self._policy_names) if f["code"] != "offers"]
+                if findings:
+                    holds.append(_hold(rec, "mig_policy_not_offered", "{} (namespace {} offers {})".format(
+                        "; ".join(f["text"] for f in findings), namespace,
+                        ", ".join(sorted(self._policy_names.get(x, x) for x in offered)) or "none")))
+        # ---- network: every NIC moves to a mapped VCF distributed portgroup
+        changes, nic_plan = [], {}
+        for nic in [d for d in devices if d.get("_typeName") in NIC_TYPES]:
+            backing = nic.get("backing") or {}
+            src_pg = ""
+            if backing.get("_typeName") == NIC_BACKING_DVPORT:
+                key = (backing.get("port") or {}).get("portgroupKey") or ""
+                src_pg = self._src_nets.get(key, key)
+            else:
+                src_pg = backing.get("deviceName") or ""
+            entry = match_pg(src_pg, self.pg_map)
+            if entry is None:
+                holds.append(_hold(rec, "mig_no_portgroup_map", "adapter {} on '{}'".format(nic.get("key"), src_pg)))
+                continue
+            pgs = {k: v for k, v in cat["portgroups"].items() if v["name"].lower() == entry["target"].lower()
+                   and (not entry["switch"] or entry["switch"] in (v.get("switch"), v.get("switch_uuid")))}
+            if len(pgs) != 1:
+                holds.append(_hold(rec, "mig_target_object_missing", "portgroup '{}' ({})".format(
+                    entry["target"], "not found" if not pgs else "on several switches: set target_switch")))
+                continue
+            pg_id, pg = next(iter(pgs.items()))
+            if not pg.get("key") or not pg.get("switch_uuid"):
+                holds.append(_hold(rec, "mig_target_pg_unreachable", "'{}' has no key or switch UUID".format(pg["name"])))
+                continue
+            off = [cat["hosts"].get(h, {}).get("name", h) for h in chosen if h not in pg.get("hosts", [])]
+            if off:
+                holds.append(_hold(rec, "mig_target_pg_unreachable", "'{}' not on {}".format(pg["name"], ", ".join(off))))
+            if self.network_map is not None:
+                from .discovery import _match_mapping
+                if _match_mapping(pg["name"], self.network_map) is None:
+                    holds.append(_hold(rec, "mig_pg_no_subnet", pg["name"]))
+            dev = dict(nic)
+            dev["backing"] = {"_typeName": NIC_BACKING_DVPORT,
+                              "port": {"switchUuid": pg["switch_uuid"], "portgroupKey": pg["key"]}}
+            changes.append({"_typeName": "VirtualDeviceConfigSpec", "operation": "edit", "device": dev})
+            nic_plan[str(nic.get("key"))] = {"from": src_pg, "to": pg["name"], "network": pg_id}
+        # ---- conflicts on the VCF side
+        uuid = cfg.get("instanceUuid") or rec.get("instance_uuid") or ""
+        if not uuid:
+            holds.append(_hold(rec, "mig_facts_unread", "no instance UUID"))
+        else:
+            try:
+                there = self.tvim.find_vm_by_instance_uuid(uuid)
+            except VCenterError as exc:
+                holds.append(_hold(rec, "mig_check_failed", "could not ask the VCF vCenter: {}".format(str(exc)[:150])))
+            else:
+                if there:
+                    holds.append(_hold(rec, "mig_uuid_on_target", there))
+        try:
+            same = [v for v in self.trest.get("/vcenter/vm", {"folders": p["folder_id"]}) or []
+                    if str(v.get("name", "")).lower() == str(cfg.get("name") or rec["vm_name"]).lower()]
+        except VCenterError as exc:
+            holds.append(_hold(rec, "mig_check_failed", "could not list the destination folder: {}".format(str(exc)[:150])))
+        else:
+            if same:
+                holds.append(_hold(rec, "mig_name_conflict", "{} in {}".format(same[0].get("vm"), p["folder"])))
+        power = str((facts["runtime"] or {}).get("powerState") or "")
+        summary = {"cluster": p["cluster"], "pool": p["pool"], "folder": p["folder"], "host": p.get("host", ""),
+                   "datastore": ds["name"], "datastore_id": p["datastore_id"], "policy": p["policy"],
+                   "policy_id": p["policy_id"], "namespace": namespace, "disk_ids": disk_ids, "nics": nic_plan,
+                   "power_state": power, "instance_uuid": uuid, "target_server": self.target_server,
+                   "need_gb": round(need_gb, 1)}
+        if eligibility.mig_blocking(holds) or self.locator is None:
+            return None, summary, holds
+        prof = [{"_typeName": "VirtualMachineDefinedProfileSpec", "profileId": p["policy_id"]}]
+        spec: Dict[str, Any] = {
+            "_typeName": "VirtualMachineRelocateSpec",
+            "service": {"_typeName": "ServiceLocator", "instanceUuid": self.pin["instance_uuid"],
+                        "url": self.pin.get("url") or self.tvim.url,
+                        "credential": {"_typeName": "ServiceLocatorNamePassword", "username": self.locator.user,
+                                       "password": self.locator.password},
+                        "sslThumbprint": self.pin["thumbprint"]},
+            "folder": moref("Folder", p["folder_id"]), "pool": moref("ResourcePool", p["pool_id"]),
+            "datastore": moref("Datastore", p["datastore_id"]), "profile": prof,
+            "disk": [{"_typeName": "VirtualMachineRelocateSpecDiskLocator", "diskId": d.get("key"),
+                      "datastore": moref("Datastore", p["datastore_id"]), "profile": prof} for d in disks],
+            "deviceChange": changes}
+        if p.get("host_id"):
+            spec["host"] = moref("HostSystem", p["host_id"])
+        if run_check:
+            holds += self._check_relocate(rec, spec)
+            if eligibility.mig_blocking(holds):
+                return None, summary, holds
+        return spec, summary, holds
+
+    def _device_holds(self, rec: Dict[str, Any], cfg: Dict[str, Any], devices: List[Dict[str, Any]],
+                      facts: Dict[str, Any]) -> List[Dict[str, Any]]:
+        out = []
+        kinds = [d.get("_typeName", "") for d in devices]
+        if cfg.get("keyId") or "VirtualTPM" in kinds:
+            out.append(_hold(rec, "mig_encrypted", "vTPM" if "VirtualTPM" in kinds else "encrypted"))
+        if cfg.get("ftInfo"):
+            out.append(_hold(rec, "mig_ft"))
+        if cfg.get("template"):
+            out.append(_hold(rec, "mig_template"))
+        if cfg.get("managedBy"):
+            out.append(_hold(rec, "mig_managed_by", str((cfg["managedBy"] or {}).get("extensionKey") or "")))
+        for d in devices:
+            t, b = d.get("_typeName", ""), d.get("backing") or {}
+            label = (d.get("deviceInfo") or {}).get("label") or "{} {}".format(t, d.get("key"))
+            if t in ("VirtualPCIPassthrough", "VirtualSriovEthernetCard") or "Vgpu" in str(b.get("_typeName", "")):
+                out.append(_hold(rec, "mig_passthrough", label))
+            elif t == "VirtualUSB":
+                out.append(_hold(rec, "mig_usb_host", label))
+            elif t in ("VirtualCdrom", "VirtualFloppy") and (d.get("connectable") or {}).get("connected"):
+                out.append(_hold(rec, "mig_host_media", label))
+            elif t == "VirtualDisk":
+                if "RawDiskMapping" in str(b.get("_typeName", "")) or "RawDisk" in str(b.get("_typeName", "")):
+                    out.append(_hold(rec, "mig_rdm", label))
+                if b.get("sharing") not in (None, "", "sharingNone"):
+                    out.append(_hold(rec, "mig_shared_disk", "{} ({})".format(label, b.get("sharing"))))
+            elif t.endswith("Controller") and d.get("sharedBus") not in (None, "", "noSharing"):
+                out.append(_hold(rec, "mig_shared_disk", "{} bus sharing {}".format(label, d.get("sharedBus"))))
+        if facts.get("busy_tasks"):
+            out.append(_hold(rec, "mig_task_running", ", ".join(facts["busy_tasks"])))
+        if facts.get("snapshot"):
+            out.append(_hold(rec, "mig_snapshot"))
+        if str((facts.get("runtime") or {}).get("powerState")) == "poweredOff":
+            out.append(_hold(rec, "mig_powered_off"))
+        elif "running" not in str(facts.get("tools") or "").lower():
+            out.append(_hold(rec, "mig_tools_not_running", str(facts.get("tools") or "unknown")))
+        return out
+
+    def _compatible(self, policy_id: str, datastore_id: str) -> Optional[bool]:
+        try:
+            data = self.trest._request("POST", "/api/vcenter/storage/policies/{}?action=check-compatibility"
+                                       .format(policy_id), body={"datastores": [datastore_id]})
+        except VCenterError:
+            return None
+        if not isinstance(data, dict):
+            return None
+        ok = {str((d or {}).get("datastore")) for d in data.get("compatible_datastores") or []}
+        bad = {str((d or {}).get("datastore")) for d in data.get("incompatible_datastores") or []}
+        if datastore_id in ok:
+            return True
+        if datastore_id in bad:
+            return False
+        return None
+
+    def _check_relocate(self, rec: Dict[str, Any], spec: Dict[str, Any]) -> List[Dict[str, Any]]:
+        try:
+            checker = moref_value(self.svim.content.get("vmProvisioningChecker"))
+            if not checker:
+                return [_hold(rec, "mig_check_failed", "the source vCenter has no provisioning checker")]
+            task = moref_value(self.svim.invoke("VirtualMachineProvisioningChecker", checker, "CheckRelocate_Task",
+                                                {"vm": moref("VirtualMachine", rec["src_moref"]), "spec": spec,
+                                                 "testType": CHECK_TESTS}))
+            info = self.svim.wait_task(task or "", poll=1.0, timeout=600, sleep=self.sleep)
+        except VCenterError as exc:
+            return [_hold(rec, "mig_check_failed", "the check could not run: {}".format(str(exc)[:200]))]
+        if info.get("state") != "success":
+            return [_hold(rec, "mig_check_failed", task_error(info) if info.get("state") == "error"
+                          else "the check did not finish")]
+        errors = []
+        for result in info.get("result") or []:
+            for err in (result or {}).get("error") or []:
+                fault = (err.get("fault") or {}).get("_typeName", "") if isinstance(err, dict) else ""
+                errors.append("{}{}".format(fault + ": " if fault else "", (err or {}).get("localizedMessage", "")))
+        return [_hold(rec, "mig_check_failed", "; ".join(errors)[:400])] if errors else []
+
+    # ----------------------------------------------------------------- where is it?
+    def locate(self, rec: Dict[str, Any]) -> Tuple[Optional[bool], Optional[str]]:
+        """(on source?, target moref or None). Either side unanswered -> (None, None)."""
+        uuid = rec.get("instance_uuid") or (rec.get("plan") or {}).get("instance_uuid") or ""
+        if not uuid:
+            return None, None
+        try:
+            on_src = self.svim.find_vm_by_instance_uuid(uuid)
+            on_tgt = self.tvim.find_vm_by_instance_uuid(uuid)
+        except VCenterError:
+            return None, None
+        return bool(on_src), on_tgt
+
+    def _settle(self, rec: Dict[str, Any], info: Optional[Dict[str, Any]]) -> str:
+        """Decide a submitted move's outcome from where the VM actually is."""
+        reason = task_error(info) if info and info.get("state") == "error" else (
+            "the task is no longer known to the source vCenter" if info is None else "")
+        on_src, on_tgt = self.locate(rec)
+        if on_tgt and not on_src:
+            rec = self.store.set_mig_state(rec["id"], st.M_LANDED, target_moref=on_tgt, target_vc=self.target_server,
+                                           progress=100, message="on the VCF vCenter as {}".format(on_tgt))
+            self.summary["landed"] += 1
+            self.log("  >  {} landed as {}".format(rec["vm_name"], on_tgt))
+            return self.post_check(rec)
+        if on_src is True and not on_tgt:
+            busy = []
+            try:
+                busy = [moref_value(t) for t in self.svim.get("VirtualMachine", rec["src_moref"], "recentTask") or []
+                        if (self.svim.task_info(moref_value(t) or "") or {}).get("state") in ("queued", "running")]
+            except VCenterError:
+                busy = ["?"]
+            if busy and info is None:
+                self.store.set_mig_state(rec["id"], st.M_MIGRATING, task_moref=busy[0] or "",
+                                         message="re-attached to running task {}".format(busy[0]))
+                return st.M_MIGRATING
+            self.store.set_mig_state(rec["id"], st.M_FAILED, message="still on the source: {}".format(
+                reason or "the move did not complete"))
+            self.summary["failed"] += 1
+            self.log("  !  {} did not move: {}".format(rec["vm_name"], reason or "still on the source"))
+            return st.M_FAILED
+        where = ("on BOTH vCenters" if on_src and on_tgt else "on neither vCenter" if on_src is False and not on_tgt
+                 else "could not be confirmed (a vCenter did not answer)")
+        self.store.set_mig_state(rec["id"], st.M_MIGRATING, message="{}{}: check by hand, then `migrate reconcile`"
+                                 .format(where, " -- " + reason if reason else ""))
+        self.summary["unknown"] += 1
+        self.log("  ?  {}: {}".format(rec["vm_name"], where))
+        return st.M_MIGRATING
+
+    # ----------------------------------------------------------------- after the move
+    def post_check(self, rec: Dict[str, Any], retries: Optional[int] = None,
+                   retry_seconds: Optional[float] = None) -> str:
+        """Check the landed VM against its plan over REST on the VCF vCenter. Datastore, NICs,
+        identity, power and policy are pass/fail; compliance that is still OUT_OF_DATE / UNKNOWN after
+        the retries leaves the VM mig_landed (unverified), never failed."""
+        plan_ = rec.get("plan") or {}
+        new = rec.get("target_moref") or ""
+        retries = int(getattr(self.cfg, "xvc_compliance_retries", 6)) if retries is None else retries
+        retry_seconds = float(getattr(self.cfg, "xvc_compliance_retry_seconds", 20)) if retry_seconds is None \
+            else retry_seconds
+        detail = self.trest.vm_detail(new) if new else None
+        checks: List[Dict[str, Any]] = []
+
+        def add(name: str, ok: Optional[bool], text: str) -> None:
+            checks.append({"check": name, "ok": ok, "detail": text})
+        if not detail:
+            self.store.set_mig_state(rec["id"], st.M_LANDED, message="landed; the VCF vCenter did not return {} "
+                                     "for checking -- `migrate verify` later".format(new or "its moref"))
+            return st.M_LANDED
+        got_uuid = str((detail.get("identity") or {}).get("instance_uuid") or "")
+        add("identity", got_uuid == plan_.get("instance_uuid") if got_uuid else None,
+            "instance UUID {}".format(got_uuid or "not reported"))
+        disks = detail.get("disks") or {}
+        wrong_ds = []
+        for key, d in disks.items():
+            path = str(((d or {}).get("backing") or {}).get("vmdk_file") or "")
+            ds = path[1:path.index("]")] if path.startswith("[") and "]" in path else ""
+            if ds != plan_.get("datastore"):
+                wrong_ds.append("disk {} on {}".format(key, ds or "?"))
+        add("datastore", not wrong_ds, "; ".join(wrong_ds) or "every disk on {}".format(plan_.get("datastore")))
+        wrong_net = []
+        for key, nic in (plan_.get("nics") or {}).items():
+            got = (((detail.get("nics") or {}).get(key) or {}).get("backing") or {}).get("network")
+            if got != nic.get("network"):
+                wrong_net.append("adapter {} on {}".format(key, got or "?"))
+        add("network", not wrong_net, "; ".join(wrong_net) or "every adapter on its mapped portgroup")
+        want_power = {"poweredOn": "POWERED_ON", "poweredOff": "POWERED_OFF", "suspended": "SUSPENDED"}.get(
+            plan_.get("power_state") or "", "")
+        add("power", (detail.get("power_state") == want_power) if want_power else None,
+            "{} (was {})".format(detail.get("power_state"), want_power or "unknown"))
+        ns = plan_.get("namespace") or ""
+        offered = self._offered(ns) if ns else None
+        attached = self.trest.vm_storage_policies(new)
+        findings = [f for f in storage_policy_findings(attached, plan_.get("disk_ids") or [], ns, offered,
+                                                       self._policy_names) if f["code"] != "offers"]
+        add("storage_policy", not findings, "; ".join(f["text"] for f in findings) or "home and disks on {}".format(
+            plan_.get("policy")))
+        compliance = None
+        for attempt in range(max(1, retries)):
+            compliance = self.trest.vm_storage_compliance(new, live=True)
+            overall = (compliance or {}).get("overall")
+            if storage_compliance_ok(compliance) or overall == "NON_COMPLIANT":
+                break
+            if attempt + 1 < max(1, retries):
+                self.sleep(retry_seconds)
+        overall = (compliance or {}).get("overall")
+        add("compliance", True if storage_compliance_ok(compliance) else (False if overall == "NON_COMPLIANT" else None),
+            storage_compliance_reason(compliance))
+        failed = [c for c in checks if c["ok"] is False]
+        pending = [c for c in checks if c["ok"] is None]
+        result = {"checked_at": time.strftime("%Y-%m-%d %H:%M:%S"), "checks": checks}
+        if failed:
+            self.store.set_mig_state(rec["id"], st.M_POST_FAILED, post_check=result, message="; ".join(
+                "{}: {}".format(c["check"], c["detail"]) for c in failed)[:400])
+            self.summary["post_failed"] += 1
+            self.log("  !  {} landed but failed its checks: {}".format(rec["vm_name"], ", ".join(c["check"] for c in failed)))
+            return st.M_POST_FAILED
+        if pending:
+            self.store.set_mig_state(rec["id"], st.M_LANDED, post_check=result, message="landed; not yet verified: "
+                                     + "; ".join("{}: {}".format(c["check"], c["detail"]) for c in pending)[:300])
+            self.log("  ~  {} landed; {} not confirmed yet (`migrate verify` later)".format(
+                rec["vm_name"], ", ".join(c["check"] for c in pending)))
+            return st.M_LANDED
+        self.store.set_mig_state(rec["id"], st.M_VERIFIED, post_check=result, message="landed and verified")
+        self.summary["verified"] += 1
+        self.log("  ok {} verified on the VCF vCenter ({})".format(rec["vm_name"], new))
+        return st.M_VERIFIED
+
+    # ----------------------------------------------------------------- reconcile / run
+    def reconcile(self, follow: bool = False) -> List[Dict[str, Any]]:
+        """Settle every mig_migrating record from facts, not memory. Running tasks are left running
+        (and returned, so `run` can follow them)."""
+        still = []
+        for rec in self.store.query_migrations(states=[st.M_MIGRATING]):
+            info = None
+            if rec.get("task_moref"):
+                try:
+                    info = self.svim.task_info(rec["task_moref"])
+                except VCenterError as exc:
+                    self.log("  ?  {}: task {} could not be read ({}); left as it is".format(
+                        rec["vm_name"], rec["task_moref"], str(exc)[:120]))
+                    still.append(rec)
+                    continue
+                if info and str(info.get("state")) in ("queued", "running"):
+                    self.log("  .. {} still moving ({}%)".format(rec["vm_name"], info.get("progress") or 0))
+                    still.append(rec)
+                    continue
+            if self._settle(rec, info) == st.M_MIGRATING:
+                fresh = self.store.get_migration(rec["id"]) or rec
+                if fresh.get("task_moref") and fresh["task_moref"] != rec.get("task_moref"):
+                    still.append(fresh)
+        return still if follow else []
+
+    def run(self, records: Sequence[Dict[str, Any]], limit: int = 0, dry_run: bool = False) -> Dict[str, Any]:
+        """Move these records (each must be mig_pending), at most `xvc_parallel` at a time."""
+        # a dry run changes nothing, so it does not settle earlier moves either (`migrate reconcile` does)
+        self._in_flight = [] if dry_run else [{"rec": r, "task": r["task_moref"]}
+                                              for r in self.reconcile(follow=True)]
+        queue = [r for r in records if r["state"] == st.M_PENDING]
+        if limit:
+            queue = queue[:limit]
+        self._queue = queue
+        while True:
+            try:
+                self._loop(dry_run)
+                if self.holds:
+                    save_holds(self.store, self.holds)
+                break
+            except KeyboardInterrupt:
+                if self.stopping:
+                    self.log("stopped; moves in flight stay mig_migrating -- `migrate reconcile` settles them")
+                    raise
+                self.stopping = True
+                self.log("stopping: nothing new is submitted; following {} move(s) in flight (Ctrl-C again to "
+                         "leave them running)".format(len(self._in_flight)))
+        return self.summary
+
+    def _loop(self, dry_run: bool) -> None:
+        parallel = max(1, min(2, int(getattr(self.cfg, "xvc_parallel", 1))))
+        poll = float(getattr(self.cfg, "xvc_poll_interval_seconds", 10))
+        timeout_s = 60 * float(getattr(self.cfg, "xvc_task_timeout_minutes", 240))
+        while self._queue or self._in_flight:
+            while self._queue and len(self._in_flight) < parallel and not self.stopping:
+                rec = self._queue.pop(0)
+                self._submit(rec, dry_run)
+            if self.stopping:
+                self._queue = []
+            for item in list(self._in_flight):
+                rec = self.store.get_migration(item["rec"]["id"]) or item["rec"]
+                try:
+                    info = self.svim.task_info(item["task"])
+                except VCenterError as exc:
+                    self.log("  ?  {}: task unreadable ({}); retrying".format(rec["vm_name"], str(exc)[:120]))
+                    continue
+                state = str((info or {}).get("state") or "")
+                if info is not None and state in ("queued", "running"):
+                    progress = int(info.get("progress") or 0)
+                    if progress != rec.get("progress"):
+                        self.store.set_mig_state(rec["id"], st.M_MIGRATING, progress=progress)
+                        self.log("  .. {} {}%".format(rec["vm_name"], progress))
+                    started = item.setdefault("started", time.monotonic())
+                    if time.monotonic() - started > timeout_s and not item.get("warned"):
+                        item["warned"] = True
+                        self.log("  !  {} has been moving for over {} minutes; still following it (never "
+                                 "cancelled automatically)".format(rec["vm_name"], int(timeout_s / 60)))
+                    continue
+                self._in_flight.remove(item)
+                if state == "success":
+                    new = moref_value(info.get("result")) if info else None
+                    on_src, on_tgt = self.locate(rec)
+                    if on_tgt and not on_src:
+                        rec = self.store.set_mig_state(rec["id"], st.M_LANDED, target_moref=on_tgt,
+                                                       target_vc=self.target_server, progress=100,
+                                                       message="on the VCF vCenter as {}".format(on_tgt))
+                        self.summary["landed"] += 1
+                        self.log("  >  {} landed as {}".format(rec["vm_name"], on_tgt))
+                        self.post_check(rec)
+                        continue
+                    self.log("  ?  {}: the task reports success ({}) but the VM was not found only on the VCF "
+                             "vCenter".format(rec["vm_name"], new))
+                self._settle(rec, info)
+            if self._in_flight:
+                self.sleep(poll)
+
+    def check(self, records: Sequence[Dict[str, Any]], run_check: bool = True) -> Dict[int, List[Dict[str, Any]]]:
+        """Every precheck for these records (vCenter's own CheckRelocate too, unless told not to), moving
+        nothing. The holds are kept for the console (META_LAST_CHECK)."""
+        out = {}
+        for rec in records:
+            _spec, _summary, holds = self.prepare(rec, run_check=run_check)
+            out[rec["id"]] = holds
+            blocking = eligibility.mig_blocking(holds)
+            self.log("  {} {}{}".format("x " if blocking else "ok", rec["vm_name"], ": " + "; ".join(
+                eligibility.cause(h["code"])["title"] for h in blocking) if blocking else ""))
+        save_holds(self.store, out)
+        return out
+
+    def _submit(self, rec: Dict[str, Any], dry_run: bool) -> None:
+        spec, summary, holds = self.prepare(rec)
+        self.holds[rec["id"]] = holds
+        for h in holds:
+            if h["level"] != "block":
+                self.log("  ~  {}: {}{}".format(rec["vm_name"], eligibility.cause(h["code"])["title"],
+                                                " ({})".format(h["detail"]) if h["detail"] else ""))
+        blocking = eligibility.mig_blocking(holds)
+        if blocking or spec is None:
+            self.summary["held"] += 1
+            for h in blocking:
+                self.log("  x  {} held: {}{}".format(rec["vm_name"], eligibility.cause(h["code"])["title"],
+                                                     " ({})".format(h["detail"]) if h["detail"] else ""))
+            return
+        if dry_run:
+            self.log("  -  {} would move to {} / {} / {} on {} ({})".format(
+                rec["vm_name"], summary["cluster"], summary["pool"], summary["folder"] or "(root)",
+                summary["datastore"], summary["policy"]))
+            return
+        # write-ahead: the record says "migrating" before vCenter is asked, so a crash can never
+        # leave a VM moving with no record of it
+        rec = self.store.set_mig_state(rec["id"], st.M_MIGRATING, plan=summary, target_vc=self.target_server,
+                                       task_moref="", progress=0, bump_attempts=True, message="submitting")
+        try:
+            task = moref_value(self.svim.invoke("VirtualMachine", rec["src_moref"], "RelocateVM_Task",
+                                                {"spec": spec, "priority": "defaultPriority"}))
+        except VimFault as exc:
+            self.log("  !  {}: the source vCenter refused the move: {}".format(rec["vm_name"], exc))
+            self._settle(rec, {"state": "error", "error": {"fault": {"_typeName": exc.fault},
+                                                           "localizedMessage": str(exc)}})
+            return
+        except VCenterError as exc:
+            # no answer: it may or may not have started -- find out, never resubmit
+            self.log("  ?  {}: no answer to the relocate ({}); looking for the VM".format(rec["vm_name"], str(exc)[:150]))
+            self._settle(rec, None)
+            return
+        self.store.set_mig_state(rec["id"], st.M_MIGRATING, task_moref=task or "", message="moving ({})".format(task))
+        self.summary["submitted"] += 1
+        self.log("  -> {} moving to {} / {} on {} ({})".format(rec["vm_name"], summary["cluster"],
+                                                              summary["folder"] or "(root)", summary["datastore"], task))
+        self._in_flight.append({"rec": self.store.get_migration(rec["id"]) or rec, "task": task or ""})
+
+
+# =============================================================================== reporting
+def status_rows(store: st.Store) -> List[Dict[str, Any]]:
+    """Each migration with, once landed, whether the VCF discovery cache has it and whether it is selected."""
+    rows = []
+    for r in store.query_migrations():
+        disc = None
+        if r.get("target_moref"):
+            disc = store.conn.execute("SELECT selected, namespace FROM discovered WHERE moref=?",
+                                      (r["target_moref"],)).fetchone()
+        rows.append(dict(r, discovered=bool(disc), selected=bool(disc and disc["selected"]),
+                         queued=bool(r.get("target_moref") and store.get_vm(r["target_moref"]))))
+    return rows
+
+
+def plan_lines(store: st.Store, holds_by_id: Optional[Dict[int, List[Dict[str, Any]]]] = None) -> List[str]:
+    lines = []
+    for r in store.query_migrations():
+        p = r.get("placement") or {}
+        where = "{} / {} / {} on {} ({})".format(p.get("cluster"), p.get("pool"), p.get("folder") or "(root)",
+                                                 p.get("datastore"), p.get("policy")) if p else "no placement yet"
+        lines.append("  [{:>3}] {:<28} {:<16} -> {}".format(r["id"], r["vm_name"], r["state"], where))
+        for h in (holds_by_id or {}).get(r["id"], []):
+            lines.append("          {} {}{}".format("x" if h["level"] == "block" else "~",
+                                                    eligibility.cause(h["code"])["title"],
+                                                    " ({})".format(h["detail"]) if h["detail"] else ""))
+    return lines or ["  no migration records -- `migrate plan --folder ...` first"]
+
+
+def overview(store: st.Store, pg_map_path: str) -> Dict[str, Any]:
+    """Everything the console's migrate page shows, from the store alone (no vCenter call)."""
+    src = store.get_meta(META_SOURCE) or {}
+    pin = store.get_meta(META_PIN) or {}
+    cat = store.get_meta(META_CATALOG) or {}
+    inv = store.get_meta(META_SRC_INV) or {}
+    last = store.get_meta(META_LAST_CHECK) or {}
+    held = last.get("records") or {}
+    try:
+        pg_rows = read_pg_map_rows(pg_map_path)
+        pg_error = ""
+    except SelectionError as exc:
+        pg_rows, pg_error = [], str(exc)
+    records = []
+    for r in status_rows(store):
+        hs = held.get(str(r["id"])) or []
+        records.append({k: r.get(k) for k in ("id", "src_moref", "vm_name", "src_folder", "state", "placement",
+                                              "target_moref", "progress", "attempts", "message", "updated_at",
+                                              "landed_at", "post_check", "discovered", "selected", "queued")}
+                       | {"holds": [dict(h, title=eligibility.cause(h["code"])["title"]) for h in hs],
+                          "blocked": bool(eligibility.mig_blocking(hs))})
+    return {
+        "source": src, "pin": {k: pin.get(k) for k in ("server", "thumbprint", "sha256", "pinned_at", "instance_uuid")}
+        if pin else {}, "locator_user": store.get_meta(META_LOCATOR_USER) or "",
+        "catalog": cat, "source_inventory": {"read_at": inv.get("read_at"), "server": inv.get("server"),
+                                             "vms": inv.get("vms") or []},
+        "records": records, "counts": store.migration_counts(), "checked_at": last.get("at"),
+        "pg_map": {"path": pg_map_path, "rows": pg_rows, "error": pg_error, "columns": PG_MAP_COLUMNS},
+    }

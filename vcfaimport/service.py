@@ -663,6 +663,11 @@ def reset_preview(store: st.Store, cfg: Config) -> Dict[str, Any]:
         # Batches holding in-flight or gated VMs are already explained by the line above.
         blockers.append("{} still running on the cluster: wait for {} to finish, or roll {} back".format(
             _plural(len(live), "batch", "batches"), *(("it", "it") if len(live) == 1 else ("them", "them"))))
+    moving = store.migration_counts().get(st.M_MIGRATING, 0)
+    if moving:
+        # a vMotion in flight: resetting would lose the only record of where that VM is
+        blockers.append("{} moving between vCenters: wait for {} to land or fail (`migrate reconcile`)".format(
+            _plural(moving, "VM is", "VMs are"), "it" if moving == 1 else "them"))
     q = store.conn.execute
     return {
         "vms": sum(counts.values()), "counts": counts, "committed": counts.get(st.S_COMMITTED, 0),
@@ -1585,6 +1590,16 @@ def record_discovery(store: st.Store, server: str, extras: Optional[Dict[str, An
         store.set_meta("vc_phase_read_at", stamps)
 
 
+def refuse_xvc_source(store: st.Store, server: str) -> None:
+    """discover / catalog read the VCF vCenter only. The legacy vCenter VMs are moved away from
+    (`migrate connect`) is never discovered into the import cache: its morefs mean nothing there."""
+    src = (store.get_meta("xvc_source") or {}).get("server")
+    if src and _server_key(src) == _server_key(server):
+        raise SelectionError("{} is this workspace's cross-vCenter source (the legacy vCenter VMs are moved "
+                             "away from); discover and catalog read the VCF vCenter only. Use `migrate plan` "
+                             "for the source.".format(server))
+
+
 def read_catalog(client: Any, store: st.Store, server: str, *, concurrency: int = 12, with_subnets: bool = True,
                  with_storage_compliance: bool = True, log: Optional[Log] = None) -> Dict[str, Any]:
     """Read the namespaces vCenter lists, their NSX subnets and the storage policies each offers -- and
@@ -1597,6 +1612,7 @@ def read_catalog(client: Any, store: st.Store, server: str, *, concurrency: int 
     be applied to VMs discovered from another."""
     from .vcenter import read_namespace_catalog
     say = log or (lambda m: None)
+    refuse_xvc_source(store, server)
     known = store.get_meta("vcenter")
     if known and _server_key(known) != _server_key(server):
         raise SelectionError("the VM cache was discovered from {} but this is {}: namespaces and policies of one "
@@ -2000,6 +2016,8 @@ def run_discovery(open_store: Callable[[], Any], client: Any, server: str, user:
     fetched = {"tools": flags["with_tools"], "placement": flags["with_placement"],
                "tags": flags["with_tags"], "storage": flags["with_storage_compliance"]}
     extras: Dict[str, Any] = {}
+    with open_store() as store:
+        refuse_xvc_source(store, server)
     try:
         client.connect()
         with open_store() as store:
