@@ -564,10 +564,16 @@ def handle(h: Any, method: str) -> None:
         if op == "host":
             _send(h, 200, [_moref("HostSystem", hh) for _c, (_d, hs) in inv["compute"].items() for hh in hs])
             return
-    if kind == "VmwareDistributedVirtualSwitch" and method == "GET" and op == "uuid":
+    if kind == "VmwareDistributedVirtualSwitch" and method == "GET" and op in ("uuid", "config"):
         if moid != inv["dvs"]["id"]:
             _fault(h, "ManagedObjectNotFound", "no such switch {}".format(moid))
             return
-        _send(h, 200, inv["dvs"]["uuid"])
+        if op == "uuid":
+            _send(h, 200, inv["dvs"]["uuid"])
+        else:
+            _send(h, 200, {"_typeName": "VMwareDVSConfigInfo", "name": inv["dvs"]["id"], "uuid": inv["dvs"]["uuid"],
+                           "productInfo": {"_typeName": "DistributedVirtualSwitchProductSpec", "name": "DVS",
+                                           "vendor": "VMware, Inc.", "version": inv["dvs"]["version"]},
+                           "maxMtu": 1500})
         return
     _fault(h, "MethodNotFound", "{} {}.{} is not modelled by the fake".format(method, kind, op), 404)

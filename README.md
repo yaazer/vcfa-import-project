@@ -911,13 +911,20 @@ destination namespace is never moved. Names are
 checked against what `migrate targets` read; an unknown or ambiguous name is refused. `migrate place`
 overrides it for single VMs.
 
-**Move or clone**, per landing spot (the landing map's `mode` column, or `migrate place --mode clone`).
+**Move or clone**, per landing spot (the landing map's `mode` column, or `migrate place --mode`). **Clone is the
+default**: an empty `mode` means clone, and so does a new landing spot in the console.
 *Move* takes the VM itself across -- live if it is running -- and nothing is left behind. *Clone* keeps the
 original as a fallback: its guest is shut down cleanly (VM Tools; the tool never forces a power-off and holds
 the VM when Tools is not running), it is copied to the VCF vCenter with the same MAC addresses, the copy is
 powered on if the original was running, and the original stays powered off on the legacy vCenter with a note
 saying where its clone went. Downtime lasts the whole copy, and the disks take space twice until you retire
-the original; Validate lists the originals kept. If a copy fails, the original is powered back on and any
+the original; Validate lists the originals kept.
+
+**Across distributed-switch versions.** A live vMotion of a running VM between VDS versions (VDS 8.0 to
+9.0 in the lab) is where moves failed, so a powered-on VM set to *Move* whose legacy switch version differs
+from its VCF switch's is flagged at Stage and when moves are checked (`mig_vds_live`, a warning: Clone it, or
+power it off first). A VCF switch older than the legacy one holds the VM (`mig_vds_downgrade`): vMotion only
+goes to the same or a newer VDS. A clone or a powered-off move hands no running port over and is not flagged. If a copy fails, the original is powered back on and any
 partial clone is named for you to remove.
 
 **Networks** move through `xvc-portgroup-map.csv` next to the config (`source_portgroup,target_portgroup

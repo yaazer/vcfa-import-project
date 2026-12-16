@@ -223,6 +223,11 @@ Read `README.md` for usage and `LAB-GUIDE.md` for the lab runbook.
     folder **and** its marker, never by name alone. Any failure before a complete clone powers the original back on
     (if the tool shut it down) and names a partial clone for a person; the tool never deletes a VM. Validate lists
     the kept originals.
+  - **Clone is the default mode** (user, 2026-12-16; `DEFAULT_MODE`): live vMotion from VDS 8.0 to VDS 9.0 failed in
+    their lab, and a cold clone hands no running port over. `vds_finding` is the one rule for switch versions, used
+    at Stage (versions cached: `xvc_source_switches` at inventory read, `switch_version` per catalog portgroup) and at
+    precheck (read live): older target switch = `mig_vds_downgrade` (block); powered-on + Move + versions differ =
+    `mig_vds_live` (warn). Unread versions say nothing -- it is advice, the vMotion's own check still runs.
   - **Hand-off is automatic and idempotent**: after a move (and after `verify`) every `mig_verified` VM without
     `handed_off_at` is read on the VCF vCenter alone, selected with its staged namespace/wave and staged into the
     queue; precheck and import are never started for it.

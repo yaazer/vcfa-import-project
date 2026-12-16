@@ -2488,10 +2488,11 @@ function xPgRows(x) {
 function xOpt(items, cur, ph) {
   return html`<option value="">${ph}</option>${items.map(([val, lbl]) => html`<option value="${val}" ${attr(String(cur) === String(val), 'selected')}>${lbl}</option>`)}`;
 }
-const XL_EMPTY = { source_folder: '', mode: 'move', namespace: '', cluster: '', pool: '', host: '', vm_folder: '', datastore: '', policy: '' };
+const XL_EMPTY = { source_folder: '', mode: 'clone', namespace: '', cluster: '', pool: '', host: '', vm_folder: '', datastore: '', policy: '' };
 // The saved landing map, as rows; folders are only ever chosen from the legacy inventory, never typed.
 function xLandingRows(x) {
-  return (x.landing_map.rows || []).map((r) => Object.assign({}, XL_EMPTY, r, { source_folder: r.source_folder === '/' ? '/' : (r.source_folder || '').replace(/^\/+|\/+$/g, '') || '/' }));
+  return (x.landing_map.rows || []).map((r) => Object.assign({}, XL_EMPTY, r, { mode: r.mode || 'clone',
+    source_folder: r.source_folder === '/' ? '/' : (r.source_folder || '').replace(/^\/+|\/+$/g, '') || '/' }));
 }
 function xlRow(v, folder, create) {
   let r = v.xl.find((x) => x.source_folder === folder);
@@ -2541,10 +2542,10 @@ function xLandingFields(v, r, f) {
   const clone = r.mode === 'clone';
   return html`<div class="stack" style="gap:10px">
     <div class="row wrap" style="gap:10px;align-items:center"><div class="seg" role="group" aria-label="Move or clone">
-      <button type="button" class="${clone ? '' : 'on'}" data-act="xlMode" data-f="${f}" data-k="move">${icon('vmotion')} Move</button>
-      <button type="button" class="${clone ? 'on' : ''}" data-act="xlMode" data-f="${f}" data-k="clone">${icon('plus')} Clone, keep the original</button></div>
-      <span class="small muted">${clone ? 'The original is shut down, copied with the same MACs, and kept powered off on the legacy vCenter as a fallback.'
-        : 'The VM itself moves: it leaves the legacy vCenter, live if it is running.'}</span> ${tip('xvc_mode')}</div>
+      <button type="button" class="${clone ? 'on' : ''}" data-act="xlMode" data-f="${f}" data-k="clone">${icon('plus')} Clone, keep the original <span class="muted small">default</span></button>
+      <button type="button" class="${clone ? '' : 'on'}" data-act="xlMode" data-f="${f}" data-k="move">${icon('vmotion')} Move</button></div>
+      <span class="small muted">${clone ? 'The original is shut down, copied with the same MACs, and kept powered off on the legacy vCenter as a fallback. A cold copy: no live hand-over between switch versions.'
+        : html`The VM itself moves: it leaves the legacy vCenter, <b>live if it is running</b> -- across distributed switch versions that is what failed before.`}</span> ${tip('xvc_mode')}</div>
     <div class="form-grid" style="grid-template-columns:minmax(220px,1fr) 2fr;align-items:end">
       ${fld(html`<b>1 · Destination namespace</b> ${tip('namespace')}`, sel('namespace', nsList.map((x) => [x.name, x.name + (x.policies ? ' · offers ' + x.policies.join(', ') : '')]), '-- choose where they are imported --'))}
       <div class="small ${noNs ? 'warn-text' : 'muted'}" style="padding-bottom:8px">${noNs
@@ -2616,14 +2617,18 @@ function xStagePreview(p) {
   const l = p.legacy || { records: [], problems: [] };
   if (!l.records.length) return '';
   const noNs = l.records.filter((r) => !r.namespace && !r.locked).length;
+  const live = l.records.filter((r) => r.warning && !r.locked && !r.problem);
   return html`<div class="section-title">Legacy VMs to move first <span class="tiny faint">${plural(l.records.length, 'VM')}</span></div>
     ${noNs ? html`<div class="note warn"><b>${plural(noNs, 'legacy VM')} without a destination namespace.</b> A VM is moved only once it is known which namespace will import it:
       choose one under <a role="button" data-act="xGoLanding">Where the legacy VMs land</a>.</div>` : ''}
+    ${live.length ? html`<div class="note warn"><b>${plural(live.length, 'VM')} would vMotion live between distributed switch versions</b>
+      (${live[0].warning.split(':')[0]}). That is what failed in the lab. Set their landing spot to <b>Clone</b> -- a cold copy -- or power them off first. ${tip('xvc_mode')}</div>` : ''}
     <div class="table-wrap" style="max-height:320px"><table class="t compact"><thead><tr><th>VM</th><th>Wave</th><th>Namespace</th><th>Lands on</th><th></th></tr></thead><tbody>
     ${l.records.map((r) => { const pl = r.placement || {}; return html`<tr><td><b>${r.vm_name}</b><div class="tiny faint">${r.folder || '(root)'}</div></td>
       <td>${waveLabel(r.wave)}</td><td>${r.namespace || html`<a role="button" class="warn-text" data-act="xGoLanding" title="Choose one under Where the legacy VMs land">choose one</a>`}</td>
       <td class="small">${pl.mode === 'clone' ? html`<span class="tag info">clone</span> ` : ''}${pl.cluster ? pl.cluster + ' / ' + (pl.folder || '(root)') + ' · ' + pl.datastore + ' (' + pl.policy + ')' : html`<span class="warn-text">no landing spot</span>`}</td>
-      <td>${r.locked ? html`<span class="tag info">already ${MIG_LABEL[r.state] || r.state}</span>` : r.problem ? html`<span class="tag warn" title="${r.problem}">held</span>` : ''}</td></tr>`; })}
+      <td>${r.locked ? html`<span class="tag info">already ${MIG_LABEL[r.state] || r.state}</span>` : r.problem ? html`<span class="tag warn" title="${r.problem}">held</span>`
+        : r.warning ? html`<span class="tag warn" title="${r.warning}">${icon('vmotion')} live, VDS versions differ</span>` : ''}</td></tr>`; })}
     </tbody></table></div>
     ${l.problems.length ? html`<div class="note warn mt-s"><ul class="plain">${l.problems.slice(0, 8).map((x) => html`<li>${x}</li>`)}</ul></div>` : ''}`;
 }

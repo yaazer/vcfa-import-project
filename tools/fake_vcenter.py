@@ -181,7 +181,9 @@ def _profile_catalog(profile: str) -> Dict[str, Any]:
                          for i, n in enumerate(LEGACY_NETWORKS)] if profile == "legacy" else
                         [("dvportgroup-{}".format(100 + i), n, "DISTRIBUTED_PORTGROUP") for i, n in enumerate(NETWORKS)]
                         + [("network-{}".format(200 + i), n, k) for i, (n, k) in enumerate(SPARE_NETWORKS)],
-            "dvs": {"id": "dvs-{}".format(profile), "uuid": DVS_UUID[profile]},
+            "dvs": {"id": "dvs-{}".format(profile), "uuid": DVS_UUID[profile],
+                    # FAKE_VC_DVS_VERSION overrides the legacy switch's version (e.g. 9.0.0, or 9.1.0 for a downgrade)
+                    "version": (os.environ.get("FAKE_VC_DVS_VERSION") or "8.0.0") if profile == "legacy" else "9.0.0"},
             "compute": {c: (drs, list(h)) for c, (drs, h) in COMPUTE[profile].items()},
             "pools": dict(POOLS[profile]), "datastores": {k: tuple(v) for k, v in DATASTORES[profile].items()},
             "thumbprint": THUMBPRINT[profile], "instance_uuid": INSTANCE_UUID[profile], "about": dict(ABOUT[profile])}

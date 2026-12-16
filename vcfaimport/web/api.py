@@ -616,7 +616,8 @@ class WebApp:
         summary["staged"] = len(result.records)
         summary["legacy_staged"] = legacy["staged"]
         summary["legacy_problems"] = legacy["problems"]
-        summary["legacy"] = {"records": [{k: r.get(k) for k in ("vm_name", "wave", "namespace", "state", "locked", "problem")}
+        summary["legacy"] = {"records": [{k: r.get(k) for k in ("vm_name", "wave", "namespace", "state", "locked", "problem",
+                                                                 "warning")}
                                          | {"mode": (r.get("placement") or {}).get("mode") or "move"}
                                          for r in legacy["records"]]}
         summary["problems"] = result.problems
@@ -1137,11 +1138,15 @@ class WebApp:
                 src = (ws.store.get_meta(xvc.META_SOURCE) or {}).get("server")
                 if not src:
                     raise ApiError(400, "connect the legacy vCenter first")
+                vim = xvc.VimClient(creds["source"].server, creds["source"].user, creds["source"].password,
+                                    insecure=creds["insecure"], log=job.log)
                 rest.connect()
+                vim.connect()
                 try:
-                    rows = xvc.read_source_inventory(ws.store, rest, src, log=job.log)
+                    rows = xvc.read_source_inventory(ws.store, rest, src, log=job.log, src_vim=vim)
                 finally:
                     rest.close()
+                    vim.close()
             return {"vms": len(rows)}
         return self._start("migrate_inventory", "Read the legacy vCenter's VMs", {"source": creds["source"].server}, run)
 

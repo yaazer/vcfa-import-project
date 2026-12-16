@@ -8113,8 +8113,9 @@ class _XvcRig:
         self.connect()
         self.cli("migrate", "plan", *plan_args)
         args = ["migrate", "place", "--all"]
+        # these tests are about moving unless they say otherwise (clone is the console's default)
         for k, v in dict(dict(cluster="PROD-CL01", vm_folder="Production/Web", datastore="vsanDatastore",
-                              policy="Gold"), **place).items():
+                              policy="Gold", mode="move"), **place).items():
             args += ["--" + k.replace("_", "-"), v]
         return self.cli(*args, expect=None)
 
@@ -8582,6 +8583,40 @@ def t_web_code_changed():
             c.close()
 
 
+@test("xvc: a live vMotion across distributed-switch versions warns at Stage and precheck; an older target switch "
+      "holds the VM; a clone or a powered-off VM is not warned")
+def t_xvc_vds_versions():
+    from vcfaimport import xvc
+    eq(xvc.vds_finding("move", True, "8.0.0", "9.0.0")[0], "mig_vds_live")
+    eq(xvc.vds_finding("clone", True, "8.0.0", "9.0.0"), None, "a cold copy hands no running port over")
+    eq(xvc.vds_finding("move", False, "8.0.0", "9.0.0"), None, "nor does a powered-off move")
+    eq(xvc.vds_finding("clone", False, "9.1.0", "9.0.0")[0], "mig_vds_downgrade", "older target, whatever the mode")
+    eq(xvc.vds_finding("move", True, "", "9.0.0"), None, "unread is not a warning")
+    with tempfile.TemporaryDirectory() as tmp:
+        rig = _XvcRig(tmp)
+        c = None
+        try:
+            c = _Console(tmp, cfg=Config.load(rig.cfg_path))
+            creds = {"source_server": rig.src_url, "source_user": rig.fv.LEGACY_USER,
+                     "source_password": rig.fv.LEGACY_PASSWORD, "accept_thumbprint": rig.fv.THUMBPRINT["vcf"]}
+            c.wait(c.ok("POST", "/api/run/migrate_connect", creds)["job"])
+            c.wait(c.ok("POST", "/api/run/migrate_inventory", {})["job"])
+            c.ok("POST", "/api/migrate/select", {"folders": ["Legacy-Apps"]})
+            row = {"source_folder": "/", "namespace": "migration-testing-ns-kcvm5", "cluster": "PROD-CL01",
+                   "vm_folder": "Production/Web", "datastore": "vsanDatastore", "policy": "Gold"}
+            prev = c.ok("POST", "/api/stage/preview", {"landing_rows": [row]})["legacy"]["records"]
+            eq({r["placement"]["mode"] for r in prev}, {"clone"}, "no mode means clone")
+            assert not any(r["warning"] for r in prev), prev
+            prev = c.ok("POST", "/api/stage/preview", {"landing_rows": [dict(row, mode="move")]})["legacy"]["records"]
+            on = {r["vm_name"] for r in prev if r["warning"]}
+            eq(on, {"leg-app-003", "leg-web-002"}, "the powered-on VMs set to move")
+            assert all("VDS 8.0.0 to VDS 9.0.0" in r["warning"] for r in prev if r["warning"]), prev
+        finally:
+            if c:
+                c.close()
+            rig.close()
+
+
 UNIT = [
     t_web_code_changed, t_xvc_store_records, t_xvc_placement_resolution,
     t_terms_cli, t_terms_prompt_and_missing, t_terms_console,
@@ -8645,7 +8680,7 @@ UNIT = [
 E2E = [
     t_xvc_vijson_client, t_xvc_server_guards, t_xvc_prechecks, t_e2e_xvc_happy, t_e2e_xvc_failure_retry,
     t_e2e_xvc_reconcile, t_e2e_xvc_post_checks, t_e2e_xvc_lock, t_web_xvc,
-    t_e2e_xvc_clone, t_e2e_xvc_clone_failures, t_e2e_xvc_clone_reconcile,
+    t_e2e_xvc_clone, t_e2e_xvc_clone_failures, t_e2e_xvc_clone_reconcile, t_xvc_vds_versions,
     t_e2e_reset_campaign, t_web_reset_campaign,
     t_e2e_wave_cleanup, t_web_wave_cleanup, t_e2e_precheck_storage_release, t_e2e_vm_deleted_before_commit,
     t_e2e_portgroups_subnets,

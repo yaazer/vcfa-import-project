@@ -183,6 +183,13 @@ MIG_CAUSES: Dict[str, Dict[str, str]] = {
     "mig_locator_creds_missing": _mig("No credentials for the VCF side", "The move needs an account on the VCF "
                                       "vCenter (the ServiceLocator credential), and none was given.",
                                       "Set VCFA_VC_PASSWORD (or VCFA_XVC_LOCATOR_PASSWORD), or `auth save` it."),
+    "mig_vds_downgrade": _mig("Target switch older than the source", "The VCF portgroup is on a distributed switch "
+                              "of an older version than the legacy one. vMotion only moves a VM to the same or a newer "
+                              "VDS version.", "Map the portgroup to one on a newer switch, or upgrade the VCF switch."),
+    "mig_vds_live": _mig("Live vMotion across VDS versions", "This VM is powered on and set to Move, so its running port "
+                         "is handed from one distributed switch version to another during the vMotion. That is what "
+                         "failed in the lab going from VDS 8.0 to VDS 9.0.",
+                         "Set its landing spot to Clone (a cold copy), or power it off before moving it.", "warn"),
     "mig_clone_no_tools": _mig("Clone needs VM Tools to shut the guest down", "In clone mode the original is shut down "
                                "cleanly before it is copied, which needs VM Tools running. The tool never forces a "
                                "power-off.", "Start VM Tools, shut the VM down yourself, or move it instead of cloning."),

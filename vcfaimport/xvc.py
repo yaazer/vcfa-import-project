@@ -248,6 +248,7 @@ def read_target_catalog(rest: VCenterClient, vim: VimClient, log: Callable[[str]
             if d.get("datastore") in cat["datastores"]:
                 cat["datastores"][d["datastore"]]["hosts"].append(hid)
     switch_uuid: Dict[str, str] = {}
+    switch_version: Dict[str, str] = {}
     for n in rest.get("/vcenter/network", {"types": "DISTRIBUTED_PORTGROUP"}) or []:
         pid = n.get("network")
         if not pid or n.get("type") != "DISTRIBUTED_PORTGROUP":
@@ -256,7 +257,11 @@ def read_target_catalog(rest: VCenterClient, vim: VimClient, log: Callable[[str]
         dvs = moref_value(config.get("distributedVirtualSwitch"))
         if dvs and dvs not in switch_uuid:
             switch_uuid[dvs] = str(vim.get("VmwareDistributedVirtualSwitch", dvs, "uuid") or "")
-        cat["portgroups"][pid] = {"name": n.get("name", ""),
+        if dvs and dvs not in switch_version:
+            sw = vim.get("VmwareDistributedVirtualSwitch", dvs, "config") or {}
+            switch_version[dvs] = str((sw.get("productInfo") or {}).get("version") or "")
+        cat["portgroups"][pid] = {"name": n.get("name", ""), "switch_version": switch_version.get(dvs or "", ""),
+                                  "backing": str(config.get("backingType") or "standard"),
                                   "key": str(vim.get("DistributedVirtualPortgroup", pid, "key") or config.get("key") or ""),
                                   "switch": dvs or "", "switch_uuid": switch_uuid.get(dvs or "", ""),
                                   "hosts": [moref_value(h) for h in vim.get("DistributedVirtualPortgroup", pid, "host") or []
@@ -392,12 +397,40 @@ META_LAST_CHECK = "xvc_last_check"      # {mig id: [hold records]} from the last
 # namespace first: where a legacy VM is imported is decided before where it lands (user, 2026-12-16)
 LANDING_COLUMNS = ["source_folder", "namespace", "cluster", "pool", "host", "vm_folder", "datastore", "policy", "mode"]
 MODES = ("move", "clone")       # clone: shut the original down, cold-clone it across, keep it powered off
+# Clone is the default (user, 2026-12-16): a cold copy sidesteps the live vMotion between VDS versions that failed in
+# their lab (VDS 8.0 -> 9.0), and keeps the original as a fallback. A landing spot with no mode is a clone.
+DEFAULT_MODE = "clone"
 CLONE_MARKER = "vcfa.xvc.source"  # extraConfig key on a clone: the instance UUID of its original
 LANDING_MAP_NAME = "xvc-landing-map.csv"
 
 
+def _version_tuple(v: Optional[str]) -> Tuple[int, ...]:
+    return _api_tuple(v or "")
+
+
+def switch_versions(vim: VimClient, portgroup_ids: Sequence[str]) -> Dict[str, Dict[str, str]]:
+    """{portgroup id: {"switch": dvs moref, "version": VDS version, "mtu": max MTU}} read over VI/JSON. A portgroup
+    whose switch cannot be read is left out (unknown, never guessed)."""
+    out: Dict[str, Dict[str, str]] = {}
+    seen: Dict[str, Dict[str, str]] = {}
+    for pg in portgroup_ids:
+        try:
+            dvs = moref_value((vim.get("DistributedVirtualPortgroup", pg, "config") or {}).get("distributedVirtualSwitch"))
+            if not dvs:
+                continue
+            if dvs not in seen:
+                cfg = vim.get("VmwareDistributedVirtualSwitch", dvs, "config") or {}
+                seen[dvs] = {"switch": dvs, "version": str((cfg.get("productInfo") or {}).get("version") or ""),
+                             "mtu": str(cfg.get("maxMtu") or "")}
+            out[pg] = seen[dvs]
+        except VCenterError:
+            continue
+    return out
+
+
 def read_source_inventory(store: st.Store, src_rest: VCenterClient, src_server: str,
-                          log: Callable[[str], None] = print) -> List[Dict[str, Any]]:
+                          log: Callable[[str], None] = print,
+                          src_vim: Optional[VimClient] = None) -> List[Dict[str, Any]]:
     """Discover on the legacy vCenter: read its VMs (REST, the same `discover` as the VCF side minus
     namespaces, tags and compliance) into `xvc_discovered`, keeping each VM's selection."""
     from .vcenter import discover
@@ -410,6 +443,11 @@ def read_source_inventory(store: st.Store, src_rest: VCenterClient, src_server: 
              "instance_uuid": v.facts.get("instance_uuid", "")} for v in vms]
     out = store.upsert_xvc_discovered(src_server, rows)
     store.set_meta("xvc_discovered_at", time.strftime("%Y-%m-%d %H:%M:%S"))
+    if src_vim is not None:
+        # the legacy switches' versions, by portgroup name: Stage warns about a live vMotion across VDS versions
+        nets = {n["name"]: n["id"] for n in src_rest.network_list() if n.get("type") == "DISTRIBUTED_PORTGROUP"}
+        vers = switch_versions(src_vim, list(nets.values()))
+        store.set_meta("xvc_source_switches", {name: vers[pid] for name, pid in nets.items() if pid in vers})
     log("read {} VM(s) from the legacy vCenter {} ({} selected)".format(len(rows), src_server, out["selected"]))
     return rows
 
@@ -469,7 +507,7 @@ def landing_from_rows(rows: Any, where: str = "landing map") -> Dict[str, Dict[s
         if not folder and not str(row.get("source_folder") or "").strip():
             continue
         entry = {c: str(row.get(c) or "").strip() for c in LANDING_COLUMNS[1:]}
-        entry["mode"] = (entry.get("mode") or "move").lower()
+        entry["mode"] = (entry.get("mode") or DEFAULT_MODE).lower()
         if entry["mode"] not in MODES:
             raise SelectionError("{}: '{}' mode must be move or clone, not {}".format(where, folder or "/", entry["mode"]))
         missing = [c for c in ("namespace", "cluster", "vm_folder", "datastore", "policy") if not entry[c]]
@@ -493,6 +531,19 @@ def match_landing(folder: str, mapping: Dict[str, Dict[str, str]]) -> Optional[T
             if best is None or score > best[0]:
                 best = (score, pattern, entry)
     return (best[1], best[2]) if best else None
+
+
+def vds_finding(mode: str, powered_on: bool, src_version: str, tgt_version: str) -> Optional[Tuple[str, str]]:
+    """(code, detail) for moving a VM between distributed switches of different versions, or None. A target switch older
+    than the source blocks (vMotion only goes to the same or a newer VDS); a live move across versions warns, because
+    that is what failed in the lab (VDS 8.0 -> 9.0) -- a clone or a powered-off move does not hand a running port over."""
+    if not src_version or not tgt_version or src_version == tgt_version:
+        return None
+    if _version_tuple(tgt_version) < _version_tuple(src_version):
+        return ("mig_vds_downgrade", "VDS {} -> {}".format(src_version, tgt_version))
+    if mode == "move" and powered_on:
+        return ("mig_vds_live", "live vMotion from VDS {} to VDS {}".format(src_version, tgt_version))
+    return None
 
 
 def stage_legacy(store: st.Store, landing: Dict[str, Dict[str, str]], folder_map: Dict[str, Any], *,
@@ -521,7 +572,7 @@ def stage_legacy(store: st.Store, landing: Dict[str, Dict[str, str]], folder_map
                 try:
                     placement = resolve_placement(cat, cluster=e["cluster"], pool=e["pool"] or None, host=e["host"] or None,
                                                   vm_folder=e["vm_folder"], datastore=e["datastore"], policy=e["policy"])
-                    placement["mode"] = e.get("mode") or "move"
+                    placement["mode"] = e.get("mode") or DEFAULT_MODE
                 except SelectionError as exc:
                     problem = "landing map entry '{}': {}".format(hit[0] or "/", exc)
                     placement = {}
@@ -539,10 +590,23 @@ def stage_legacy(store: st.Store, landing: Dict[str, Dict[str, str]], folder_map
                 problem = "storage policy {} is not one namespace {} offers ({})".format(
                     placement.get("policy"), namespace,
                     ", ".join(sorted(cat.get("policies", {}).get(x, x) for x in offered)) or "none")
+        warning = ""
         if pg_map is not None and not problem:
             unmapped = [n for n in vm.get("networks") or [] if match_pg(n, pg_map) is None]
             if unmapped:
                 problem = "portgroup {} not mapped to a VCF portgroup".format(", ".join(unmapped))
+            elif placement and not locked:
+                src_sw = store.get_meta("xvc_source_switches") or {}
+                for net in vm.get("networks") or []:
+                    tgt = [p for p in (cat.get("portgroups") or {}).values()
+                           if p.get("name", "").lower() == match_pg(net, pg_map)["target"].lower()]
+                    f = vds_finding(placement.get("mode") or DEFAULT_MODE, vm.get("power_state") == "POWERED_ON",
+                                    (src_sw.get(net) or {}).get("version", ""), tgt[0].get("switch_version", "") if tgt else "")
+                    if f and f[0] == "mig_vds_downgrade":
+                        problem = "the VCF switch is older than the legacy one ({}): vMotion cannot go that way".format(f[1])
+                        break
+                    if f:
+                        warning = "{}: consider Clone (cold) for this VM".format(f[1])
         w = (rec or {}).get("wave") if locked else (wave or (fm.wave if fm and fm.wave else None)
                                                      or (rec or {}).get("wave") or 1)
         if problem:
@@ -550,7 +614,7 @@ def stage_legacy(store: st.Store, landing: Dict[str, Dict[str, str]], folder_map
         records.append({"moref": vm["moref"], "vm_name": vm["name"], "folder": vm["folder"], "wave": w,
                         "namespace": namespace if not locked else (rec or {}).get("namespace", ""),
                         "placement": placement, "state": (rec or {}).get("state") or "new", "locked": locked,
-                        "problem": problem})
+                        "problem": problem, "warning": warning})
         if dry_run or locked:
             continue
         mig, _created = store.upsert_migration(src, vm["moref"], vm["name"], vm.get("instance_uuid", ""), vm["folder"])
@@ -876,6 +940,13 @@ class Migrator:
                 from .discovery import _match_mapping
                 if _match_mapping(pg["name"], self.network_map) is None:
                     holds.append(_hold(rec, "mig_pg_no_subnet", pg["name"]))
+            src_key = (backing.get("port") or {}).get("portgroupKey") or ""
+            if src_key and pg.get("switch_version"):
+                src_ver = (switch_versions(self.svim, [src_key]).get(src_key) or {}).get("version", "")
+                f = vds_finding(p.get("mode") or DEFAULT_MODE,
+                                str((facts["runtime"] or {}).get("powerState")) == "poweredOn", src_ver, pg["switch_version"])
+                if f:
+                    holds.append(_hold(rec, f[0], f[1]))
             dev = dict(nic)
             dev["backing"] = {"_typeName": NIC_BACKING_DVPORT,
                               "port": {"switchUuid": pg["switch_uuid"], "portgroupKey": pg["key"]}}
