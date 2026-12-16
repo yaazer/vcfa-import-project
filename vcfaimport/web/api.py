@@ -108,6 +108,18 @@ def _list(value, cast=str) -> Optional[List[Any]]:
         raise ApiError(400, "expected a list of {} values, got {!r}".format(cast.__name__, value))
 
 
+def _code_mtime() -> float:
+    """Newest modification time of this package's Python files when it runs from a source tree; 0 inside a .pyz
+    or a frozen build (nothing there can change under a running console)."""
+    root = Path(__file__).resolve().parent.parent
+    if not root.is_dir():
+        return 0.0
+    try:
+        return max((p.stat().st_mtime for p in root.rglob("*.py")), default=0.0)
+    except OSError:
+        return 0.0
+
+
 def _str_list(value) -> List[str]:
     """A list of non-empty strings from a JSON body field; anything else is a 400."""
     if value is None:
@@ -177,6 +189,9 @@ class WebApp:
         self._scheduler_stop = threading.Event()
         self._accepted: set = set()             # (console user, terms sha256) known to have accepted
         self.sessions = access.Sessions()       # password sign-ins; memory only
+        # The page's files are read from disk on every load, the server's code only at start: after an update a
+        # running console would serve new pages from old logic. Pulse says so, and the page asks for a restart.
+        self._code_stamp = _code_mtime()
 
     def _effective_cfg(self) -> Config:
         """The TOML baseline with the workspace settings layered on."""
@@ -290,6 +305,7 @@ class WebApp:
                            "failed": mig.get(st.M_FAILED, 0) + mig.get(st.M_POST_FAILED, 0),
                            "landed": sum(mig.get(x, 0) for x in st.MIG_ON_TARGET_STATES)},
             "me": current_user(),
+            "code_changed": bool(self._code_stamp) and _code_mtime() > self._code_stamp,
         }
 
     def eligibility(self, q, body) -> Dict[str, Any]:

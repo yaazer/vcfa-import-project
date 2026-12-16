@@ -8567,8 +8567,23 @@ def t_e2e_xvc_clone_reconcile():
             rig.close()
 
 
+@test("web: the console says when its own code changed on disk after it started (new pages, old server logic)")
+def t_web_code_changed():
+    import time as _t
+    with tempfile.TemporaryDirectory() as tmp:
+        c = _Console(tmp)
+        try:
+            eq(c.ok("GET", "/api/pulse")["code_changed"], False, "fresh start")
+            c.app._code_stamp = 1.0                 # as if the files changed after the console started
+            eq(c.ok("GET", "/api/pulse")["code_changed"], True)
+            c.app._code_stamp = _t.time() + 3600
+            eq(c.ok("GET", "/api/pulse")["code_changed"], False)
+        finally:
+            c.close()
+
+
 UNIT = [
-    t_xvc_store_records, t_xvc_placement_resolution,
+    t_web_code_changed, t_xvc_store_records, t_xvc_placement_resolution,
     t_terms_cli, t_terms_prompt_and_missing, t_terms_console,
     t_store_clear_campaign,
     t_activity_now, t_activity_timeline, t_web_activity,

@@ -990,6 +990,7 @@ function renderTopbar() {
   const v = S.view, p = S.pulse, i = S.info;
   mount($('#topbar'), html`<div><h1>${v ? v.title : ''}</h1>${v && v.sub ? html`<div class="sub">${v.sub}</div>` : ''}</div>
     <span class="spacer"></span>
+    ${p && p.code_changed ? html`<span class="tag warn" title="The console's code was updated on disk after it started. Pages are already the new ones, the server logic is still the old one, so they can disagree. Stop the console and start it again.">${icon('refresh')} Restart the console: its code changed</span>` : ''}
     ${p && p.job ? html`<button class="jobchip" data-act="showJob" data-id="${p.job.id}"><span class="spinner"></span><span>${p.job.title}</span></button>` : ''}
     ${i ? html`<span class="ctxchip" data-tip="context" tabindex="0">ctx <b>${i.context || 'current'}</b></span>
       <span class="ctxchip" data-tip="commit_action" tabindex="0">commit <b class="${i.settings.commit_action === 'Auto' ? 'warn-text' : ''}">${i.settings.commit_action}</b></span>` : ''}
