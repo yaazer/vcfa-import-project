@@ -864,6 +864,72 @@ it never touches batches it did not create.
 
 ---
 
+## Moving VMs from another vCenter
+
+> **Not yet run against a real vCenter.** Everything below was built and tested against simulated
+> vCenters. Try it on a throwaway VM first; CLAUDE.md lists what still has to be confirmed in a lab.
+
+In the console it is the **vMotion from vCenter** page (sidebar, *Before import*): one column worked
+top to bottom -- connect both vCenters and pin the VCF vCenter's certificate, read the legacy VMs and
+tick the ones to move, map their portgroups, choose where they land, precheck, move. Every read and
+move runs as a job in the Activity pane; passwords typed there stay in the console's memory only. The
+CLI below does the same through the same engine, on the same workspace.
+
+When the VMs to import still live on a **legacy vSphere 8.0 Update 1 (or later) vCenter**, `migrate` moves
+them onto the VCF vCenter first with a cross-vCenter vMotion (Advanced Cross vCenter vMotion: the two
+vCenters do not need to share SSO). Every move changes compute, storage and network. Once a VM has
+landed, the normal pipeline takes it from there: `discover` finds it on the VCF vCenter, then select,
+stage, precheck and import as usual.
+
+```bash
+export VCFA_VC_SERVER=vcf-vc.example.local VCFA_VC_USER=administrator@vsphere.local     # the VCF vCenter
+export VCFA_XVC_SOURCE=old-vc.example.local VCFA_XVC_SOURCE_USER=administrator@legacy.local
+# passwords: VCFA_VC_PASSWORD / VCFA_XVC_SOURCE_PASSWORD, `auth save`, or the prompt
+
+vcfa-import -c cfg.toml migrate connect                       # prints the VCF vCenter's thumbprint
+vcfa-import -c cfg.toml migrate connect --accept-thumbprint AB:CD:...   # after you compared it
+vcfa-import -c cfg.toml migrate targets                       # clusters, pools, folders, datastores, portgroups, policies
+vcfa-import -c cfg.toml migrate plan --folder Legacy-Apps     # which source VMs move
+vcfa-import -c cfg.toml migrate place --folder Legacy-Apps \
+    --cluster PROD-CL01 --vm-folder Migration/Wave1 --datastore vsanDatastore --policy Gold
+vcfa-import -c cfg.toml migrate check                         # every precheck, incl. vCenter's own; moves nothing
+vcfa-import -c cfg.toml migrate run --yes                     # move, then verify each landed VM
+vcfa-import -c cfg.toml migrate status                        # new VCF morefs, and how far each got in the import
+vcfa-import -c cfg.toml discover                              # the landed VMs join the import pipeline
+```
+
+**Where a VM lands** is chosen per folder, per name or per record with `migrate place`: cluster, resource
+pool (default `Resources`), VM folder, optional host (needed when the cluster's DRS is off), one datastore
+and one storage policy for the VM home and every disk. Names are checked against what `migrate targets`
+read; an unknown or ambiguous name is refused.
+
+**Networks** move through `xvc-portgroup-map.csv` next to the config (`source_portgroup,target_portgroup
+[,target_switch]`, globs allowed). Every adapter must map to a VCF distributed portgroup. The target
+portgroup should also be in the network map (`portgroup-map.csv`), or staging will not know its subnet.
+
+**Storage is checked before and after.** Before: the policy must be one the destination folder's
+namespace offers (from the folder map -- no namespace means no move), the datastore must be mounted on
+the destination hosts, have room for the disks plus `xvc_ds_headroom_pct`, and be compatible with the
+policy. After: the landed VM's datastores, adapters, identity, power state, policies and live compliance
+are read back. A VM that fails these is `mig_post_failed`; one whose compliance has not settled yet stays
+`mig_landed` until `migrate verify`.
+
+**What holds a VM back** (it never moves while held): no placement, unmapped portgroups, encryption or a
+vTPM, Fault Tolerance, passthrough or host USB devices, connected CD/floppy media, RDMs, shared disks,
+templates, VMs managed by another solution, a name already in the destination folder, the VM already on
+the VCF vCenter, a task running on it, or vCenter's own relocate check failing (CPU/EVC, vMotion network,
+permissions). Snapshots, powered-off VMs (a cold move) and VM Tools not running are warnings.
+
+**When something goes wrong.** A move that fails leaves the VM on the legacy vCenter (`mig_failed`);
+`migrate retry --id N` queues it again. The tool never trusts a task's error alone: it looks for the VM on
+both vCenters. A VM it cannot place with certainty stays `mig_migrating` until `migrate reconcile`, which
+also settles moves after a crash or a closed terminal. Ctrl-C once stops new moves and follows the running
+ones to the end; a move is never cancelled automatically.
+
+Settings (`[xvc]` in the config): `xvc_parallel` (1 or 2 moves at once), `xvc_poll_interval_seconds`,
+`xvc_task_timeout_minutes` (reported only), `xvc_ds_headroom_pct`, `xvc_compliance_retries`,
+`xvc_compliance_retry_seconds`.
+
 ## Commands
 
 | command | what it does |
